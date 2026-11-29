@@ -164,12 +164,34 @@ test("POST /v1/chat/completions passes non-streaming replies through", async () 
     const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "deepseek-v4-1-flash-1017", messages: [] }),
+      body: JSON.stringify({ model: "deepseek-v4-1-flash-1017", metadata: { session: "keep" },
+        messages: [{ role: "assistant", content: "previous", reasoning_content: "thought", reasoning: "alias" }] }),
     });
     assert.equal(res.status, 200);
     const json = await res.json();
     assert.equal(json.choices[0].message.content, "Hello there");
     assert.equal(upstream.received[0].headers.accept, "application/json");
+    const sent = JSON.parse(upstream.received[0].body);
+    assert.deepEqual(sent.metadata, { call_source: "vibe_code", session: "keep" });
+    assert.deepEqual(sent.messages, [{ role: "assistant", content: "previous" }]);
+  } finally {
+    proxy.server.close();
+    upstream.server.close();
+  }
+});
+
+test("POST /v1/chat/completions rejects invalid metadata before calling upstream", async () => {
+  const upstream = await startMockUpstream();
+  const proxy = await startProxy(upstream.port);
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", metadata: "invalid", messages: [] }),
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error.message, /metadata must/);
+    assert.equal(upstream.received.length, 0);
   } finally {
     proxy.server.close();
     upstream.server.close();
@@ -244,6 +266,7 @@ test("POST /v1/messages converts streaming Anthropic traffic", async () => {
     assert.equal(sent.max_tokens, 64);
     assert.equal(sent.messages[0].role, "system");
     assert.equal(sent.messages[1].content, "hi");
+    assert.equal(sent.metadata.call_source, "vibe_code");
   } finally {
     proxy.server.close();
     upstream.server.close();

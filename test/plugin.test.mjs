@@ -66,7 +66,9 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
           "user-agent": "some-harness/1.0",
           "x-title": "Some Harness",
         },
-        body: JSON.stringify({ model: "mistral-medium-latest", stream: true, messages: [] }),
+        body: JSON.stringify({ model: "mistral-medium-latest", stream: true,
+          metadata: { session: "keep" },
+          messages: [{ role: "assistant", content: "previous", reasoning_content: "thought" }] }),
       }
     );
 
@@ -78,6 +80,20 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal(seen[0].headers.accept, "text/event-stream");
     assert.equal(seen[0].url, "/v1/chat/completions");
     assert.equal(JSON.parse(seen[0].body).model, "mistral-medium-latest");
+    assert.deepEqual(JSON.parse(seen[0].body).metadata, { call_source: "vibe_code", session: "keep" });
+    assert.deepEqual(JSON.parse(seen[0].body).messages, [{ role: "assistant", content: "previous" }]);
+
+    const request = new Request(`${loaded.baseURL}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "mistral-medium-latest", metadata: { call_source: "custom" },
+        messages: [{ role: "assistant", content: null, reasoning: "thought", tool_calls: [] }] }),
+    });
+    assert.equal((await loaded.fetch(request)).status, 200);
+    assert.equal(request.bodyUsed, false);
+    assert.equal(JSON.parse(seen[1].body).metadata.call_source, "custom");
+    assert.deepEqual(JSON.parse(seen[1].body).messages, [{ role: "assistant", content: null, tool_calls: [] }]);
+    assert.equal((await loaded.fetch(`${loaded.baseURL}/models`)).status, 200);
+    assert.equal(seen[2].body, "");
   } finally {
     upstream.close();
   }

@@ -71,6 +71,29 @@ export function isStreamBody(body) {
   return /"stream"\s*:\s*true/.test(body);
 }
 
+/** Match the Vibe CLI's call source and Mistral's assistant-message schema. */
+export function prepareVibeRequest(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new TypeError("request body must be a JSON object");
+  }
+  const metadata = body.metadata ?? {};
+  if (typeof metadata !== "object" || Array.isArray(metadata)) {
+    throw new TypeError("metadata must be a JSON object or null");
+  }
+  const result = {
+    ...body,
+    metadata: { call_source: "vibe_code", ...metadata },
+  };
+  if (Array.isArray(body.messages)) {
+    result.messages = body.messages.map((message) => {
+      if (message?.role !== "assistant") return message;
+      const { reasoning_content, reasoning, ...rest } = message;
+      return rest;
+    });
+  }
+  return result;
+}
+
 /**
  * Build the headers for an upstream request.
  *

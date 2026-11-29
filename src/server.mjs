@@ -38,6 +38,7 @@ import {
   mapModel,
   MODEL_PRICES,
   MODELS,
+  prepareVibeRequest,
   resolveApiKey,
   sanitizeHeaders,
 } from "./core.mjs";
@@ -211,7 +212,12 @@ async function handleChatCompletions(req, res, config, stats) {
   if (!body.model) return sendOpenAIError(res, 400, "missing model");
   body.model = mapModel(body.model, config.modelMap);
 
-  const payload = JSON.stringify(body);
+  let payload;
+  try {
+    payload = JSON.stringify(prepareVibeRequest(body));
+  } catch (error) {
+    return sendOpenAIError(res, 400, error.message);
+  }
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
     headers: sanitizeHeaders(req.headers, {
@@ -252,7 +258,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
 
   const openAI = anthropicRequestToOpenAI(body);
   openAI.model = mapModel(openAI.model, config.modelMap);
-  const payload = JSON.stringify(openAI);
+  const payload = JSON.stringify(prepareVibeRequest(openAI));
 
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",

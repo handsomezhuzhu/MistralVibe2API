@@ -8,11 +8,45 @@ import {
   mapModel,
   MODELS,
   openAIModelsFromUpstream,
+  prepareVibeRequest,
   resolveApiKey,
   sanitizeHeaders,
   UPSTREAM_BASE,
   VIBE_SDK_USER_AGENT,
 } from "../src/core.mjs";
+
+test("prepareVibeRequest preserves metadata and tool history without mutating input", () => {
+  const body = {
+    metadata: { session: "keep" },
+    reasoning_effort: "high",
+    messages: [
+      { role: "user", content: "question", reasoning: "keep" },
+      { role: "assistant", content: null, reasoning_content: "thought", reasoning: null,
+        tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call-1", content: "result", reasoning: "keep" },
+      { role: "assistant", content: "answer", reasoning_content: "" },
+    ],
+  };
+  const original = structuredClone(body);
+  const expected = structuredClone(body);
+  expected.metadata.call_source = "vibe_code";
+  delete expected.messages[1].reasoning_content;
+  delete expected.messages[1].reasoning;
+  delete expected.messages[3].reasoning_content;
+  assert.deepEqual(prepareVibeRequest(body), expected);
+  assert.deepEqual(body, original);
+});
+
+test("prepareVibeRequest defaults missing metadata and preserves explicit call_source", () => {
+  for (const body of [{}, { metadata: null }]) {
+    assert.deepEqual(prepareVibeRequest(body).metadata, { call_source: "vibe_code" });
+  }
+  assert.deepEqual(prepareVibeRequest({ metadata: { call_source: "custom", session: "keep" } }).metadata,
+    { call_source: "custom", session: "keep" });
+  for (const metadata of ["invalid", 1, true, []]) {
+    assert.throws(() => prepareVibeRequest({ metadata }), /metadata must/);
+  }
+});
 
 test("isStreamBody detects stream:true", () => {
   assert.equal(isStreamBody('{"stream":true}'), true);

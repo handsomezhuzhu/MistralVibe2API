@@ -28,6 +28,7 @@ import {
   MODELS,
   openAIModelsFromUpstream,
   poolForKeyType,
+  prepareVibeRequest,
   sanitizeHeaders,
   UPSTREAM_BASE,
   vibeCatalogFromUpstream,
@@ -189,14 +190,20 @@ const MistralVibePlugin = async (input, options = {}) => {
           baseURL: opts.upstreamBase,
           apiKey,
           async fetch(input, init) {
-            const url = typeof input === "string" ? input : input.url;
-            const headers = sanitizeHeaders(init?.headers, {
+            const url = input instanceof Request ? input.url : String(input);
+            let body = init?.body;
+            const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+            if (method.toUpperCase() === "POST" && new URL(url).pathname.replace(/\/+$/, "").endsWith("/chat/completions")) {
+              if (body === undefined && input instanceof Request) body = await input.clone().text();
+              if (typeof body === "string") body = JSON.stringify(prepareVibeRequest(JSON.parse(body)));
+            }
+            const headers = sanitizeHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined), {
               apiKey,
               userAgent: opts.userAgent,
               extraHeaders: opts.extraHeaders,
-              body: init?.body,
+              body,
             });
-            return fetch(url, { ...init, headers });
+            return fetch(input, { ...init, ...(body === undefined ? {} : { body }), headers });
           },
         };
       },
