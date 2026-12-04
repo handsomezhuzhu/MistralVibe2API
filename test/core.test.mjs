@@ -262,19 +262,22 @@ test("extractUsage reads a non-streaming JSON body", async () => {
 
 test("budgetToWindows maps both pools from the live response shape", async () => {
   const { budgetToWindows } = await import("../src/core.mjs");
+  // A renewal in the future: a hard-coded date makes this test rot once it
+  // passes, since resetSpan only reports a positive remaining time.
+  const resetAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
   const windows = budgetToWindows({
     vibe_budget: {
       usage_percentage: 13.916714140666667,
       initial_budget: 300.0,
       currency: "USD",
-      reset_at: "2026-12-01T00:00:00Z",
+      reset_at: resetAt,
       payg_enabled: false,
     },
     api_budget: {
       usage_percentage: 0.9228938266666666,
       initial_budget: 30.0,
       currency: "USD",
-      reset_at: "2026-12-01T00:00:00Z",
+      reset_at: resetAt,
       payg_enabled: false,
     },
   });
@@ -284,7 +287,7 @@ test("budgetToWindows maps both pools from the live response shape", async () =>
   assert.equal(vibe.limit, 300);
   assert.equal(vibe.amount, 41.75);
   assert.equal(vibe.unit, "USD");
-  assert.equal(vibe.resetsAt, "2026-12-01T00:00:00Z");
+  assert.equal(vibe.resetsAt, resetAt);
   assert.ok(vibe.span > 0);
   assert.equal(api.name, "API");
   assert.equal(api.limit, 30);
