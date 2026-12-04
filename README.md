@@ -105,6 +105,47 @@ Accept: text/event-stream        # 流式时
 4. **优先使用 Vibe 表面的模型名**（`mistral-vibe-cli-latest` 等），这是 CLI 真正发上去的线报名；
 5. **只透传 `content-type` 和 `accept`**，其余客户端头全部剥掉（`user-agent`、`x-stainless-*`、`x-title`、`origin`、`referer`、`anthropic-*`、`x-api-key`、cookie……）， Mistral 看不到前端是哪个 harness。
 
+### ⚠️ 2026-12-01 政策生效后：指纹方案失效（实测）
+
+政策生效后（2026-12-04 实测，付费 Vibe key），**Vibe 池 0%，API 池被消耗**：
+
+- 完整 Vibe 指纹（SDK UA + `mistral-vibe-cli-latest` + Vibe key）→ 记 **API 池**
+- 四种组合（无 UA / SDK UA / `Origin: chat.mistral.ai` / 两者）→ **全部记 API 池**，Vibe 池 0% 不动
+
+结论：Mistral 不再靠 UA/模型名/Origin 判定来源，**指纹伪装已无效**。
+
+Mistral 现在的判别依据是**凭证类型**——要么是 Vibe key（`plan_type: CHAT`），要么是 OAuth ID token。查 CLI 源码（`vibe/setup/auth/_oidc_config.py`）可知 Vibe 客户端可以改用 OAuth 登录：
+
+```
+issuer    = https://auth.mistral.ai
+client_id = 829da7e7-628f-4795-829a-8cca609c76d4
+audience  = https://api.mistral.ai
+令牌以 Authorization: Bearer <id_token> 发给 API
+```
+
+该 OAuth 流程目前开关是 `VIBE_CLI_OIDC_ENABLED`（默认关闭），但这是 Mistral 明确的"官方客户端"凭证，**Vibe 额度按它记账**。
+
+**这意味着**：本项目的「Vibe 额度」承诺在 12-01 后不再成立。插件仍可正常使用（模型、工具、缓存、计费统计全部照旧），但流量计入 API 额度。相关选项与文档见下文的「Key 类型识别与路由策略」——`keyPreference` 现在的作用是**在两条池之间分配**，而不是"绕过 API 额度"。
+
+#### 为什么插件做不到（技术边界）
+
+OAuth 方案不能由插件实现，原因有三：
+
+1. **credential 类型不同**：magpie 插件存的是 `{type: "api", key}`，OAuth 要存 `{type: "oauth", access, refresh, expires}`。magpie 支持 oauth 方法，但客户端注册（`client_id`）是 **Vibe CLI 专用的内部注册**，不是公开的；拿它做第三方工具属于冒用官方客户端身份，与「非 Mistral 产品」这一政策目标直接冲突。
+2. **官方 CLI 本身也还在灰度**：OAuth 目前要 `VIBE_CLI_OIDC_ENABLED=1` 才启用，默认仍是 API key 路径。
+3. **一旦 Mistral 收紧，任何伪造的 OAuth 都会被拒**：ID token 带 issuer/audience/client_id 校验，Mistral 侧可以随时限定到具体客户端。
+
+#### 当前可行的做法
+
+| 方案 | 是否能拿到 Vibe 额度 | 说明 |
+| --- | --- | --- |
+| 插件 + Vibe key（现状） | ❌ 记 API 池 | 功能完整，只是计费归属变了 |
+| 插件 + 路由 `keyPreference=vibe` | ❌ 同上 | 额度池字段仍在，但 Vibe 池不再被消耗 |
+| 直接用官方 Vibe CLI | ✅ | 唯一确定能走 Vibe 额度的路径 |
+| 等待 Mistral 开放第三方客户端注册 | 待定 | 只能等官方政策 |
+
+**务实建议**：如果 API 额度（$30/月）够用，插件照用无妨——模型、缓存、计费统计功能都是完整的。若必须走 Vibe 额度（$300/月），目前只能使用官方 CLI / ACP（Mistral 明确表示"通过 ACP 使用 Mistral harness"是被接受的）。
+
 ### 关键实测：计量归属由 key 类型决定，不是客户端指纹
 
 用三种 key 交叉实测（2026-11，同账户）：
