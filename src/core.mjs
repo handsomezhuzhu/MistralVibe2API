@@ -78,15 +78,28 @@ export function isStreamBody(body) {
  * full session attribution the telemetry side builds
  * (vibe/core/telemetry/build_metadata.py, TelemetryRequestMetadata), and that
  * is what Mistral reads to land the completion in the Vibe request marts
- * (`quota.request_done` rows). Measured on a paid Vibe key after the
- * 2026-12-01 policy took effect: with `call_source` alone the request still
- * bills the API allowance; with this attribution block the same request bills
- * the Vibe allowance and leaves the API allowance untouched.
+ * (`quota.request_done` rows).
+ *
+ * Measured on a paid Vibe key after the 2026-12-01 policy took effect, the
+ * attribution block is the billing switch — the key type is not:
+ *
+ *   any key + attribution  -> Vibe allowance, API allowance untouched
+ *   any key + no metadata  -> API allowance
+ *
+ * (An API key with the block bills the Vibe pool just the same, so the key
+ * type only gates which models the tier may call.) With `attribution: false`
+ * the block is not injected and the traffic bills the API allowance, which
+ * is how a user can choose to spend the smaller pool first.
  *
  * Explicit caller metadata always wins, field by field, so a client that
  * supplies its own session id keeps it.
  */
 export const VIBE_CALL_SOURCE = "vibe_code";
+
+/** The allowance pool the proxy's traffic bills, set by the attribution. */
+export function poolForAttribution(attribution) {
+  return attribution ? "vibe_budget" : "api_budget";
+}
 
 /** The attribution block the CLI attaches to each provider request. */
 export function buildVibeAttribution(overrides = {}) {
@@ -105,7 +118,7 @@ export function buildVibeAttribution(overrides = {}) {
 }
 
 /** Match the Vibe CLI's call source and Mistral's assistant-message schema. */
-export function prepareVibeRequest(body) {
+export function prepareVibeRequest(body, { attribution = true } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new TypeError("request body must be a JSON object");
   }
@@ -113,28 +126,31 @@ export function prepareVibeRequest(body) {
   if (typeof metadata !== "object" || Array.isArray(metadata)) {
     throw new TypeError("metadata must be a JSON object or null");
   }
-  // Platform fields follow the host: the CLI reports what it runs on, and a
-  // request claiming macOS from a Linux box reads as a replayed client.
-  const platform =
-    typeof process !== "undefined" && process.platform
-      ? process.platform === "win32"
-        ? "windows"
-        : process.platform
-      : "linux";
-  const arch =
-    typeof process !== "undefined" && process.arch ? process.arch : "x64";
-  const result = {
-    ...body,
-    metadata: {
-      ...buildVibeAttribution({ os: platform, arch }),
-      ...metadata,
-      // the caller may name its own, but it never loses the attribution
-      call_source: metadata.call_source ?? VIBE_CALL_SOURCE,
-      call_type: metadata.call_type ?? "main_call",
-      host_kind: metadata.host_kind ?? "local",
-      session_id: metadata.session_id ?? `vibe-${sessionFingerprint(body)}`,
-    },
-  };
+  let result = { ...body };
+  if (attribution) {
+    // Platform fields follow the host: the CLI reports what it runs on, and a
+    // request claiming macOS from a Linux box reads as a replayed client.
+    const platform =
+      typeof process !== "undefined" && process.platform
+        ? process.platform === "win32"
+          ? "windows"
+          : process.platform
+        : "linux";
+    const arch =
+      typeof process !== "undefined" && process.arch ? process.arch : "x64";
+    result = {
+      ...result,
+      metadata: {
+        ...buildVibeAttribution({ os: platform, arch }),
+        ...metadata,
+        // the caller may name its own, but it never loses the attribution
+        call_source: metadata.call_source ?? VIBE_CALL_SOURCE,
+        call_type: metadata.call_type ?? "main_call",
+        host_kind: metadata.host_kind ?? "local",
+        session_id: metadata.session_id ?? `vibe-${sessionFingerprint(body)}`,
+      },
+    };
+  }
   if (Array.isArray(body.messages)) {
     result.messages = body.messages.map((message) => {
       if (message?.role !== "assistant") return message;
@@ -400,6 +416,9 @@ function truthy(value) {
 
 /** Build a runtime config from environment variables. */
 export function loadConfig(env = {}) {
+  const attributionOff = ["0", "false", "off", "no"].includes(
+    String(env.ATTRIBUTION ?? "").toLowerCase()
+  );
   return {
     upstreamBase: (env.MISTRAL_UPSTREAM_BASE ?? UPSTREAM_BASE).replace(/\/+$/, ""),
     userAgent: env.VIBE_USER_AGENT ?? VIBE_SDK_USER_AGENT,
@@ -408,6 +427,9 @@ export function loadConfig(env = {}) {
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),
     modelMap: parseJson(env.MODEL_MAP),
     quiet: truthy(env.QUIET),
+    // The attribution block is the billing switch (measured 2026-12): with
+    // it, traffic bills the Vibe allowance; without it, the API allowance.
+    attribution: !attributionOff,
   };
 }
 

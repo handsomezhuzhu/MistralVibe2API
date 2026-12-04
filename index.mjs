@@ -27,7 +27,7 @@ import {
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
-  poolForKeyType,
+  poolForAttribution,
   prepareVibeRequest,
   sanitizeHeaders,
   UPSTREAM_BASE,
@@ -35,21 +35,23 @@ import {
 } from "./src/core.mjs";
 
 const PROVIDER = "mistral-vibe";
-/** Which key type's pool routing should prefer: "vibe" | "api" | "quota". */
-const KEY_PREFERENCES = ["vibe", "api", "quota"];
 
 /** Options accepted as the plugin's second argument (plugins.json "options"). */
 function resolveOptions(options = {}) {
-  const preference = KEY_PREFERENCES.includes(options.keyPreference)
-    ? options.keyPreference
-    : "vibe";
   return {
     upstreamBase: (options.upstreamBase ?? UPSTREAM_BASE).replace(/\/+$/, ""),
     consoleBase: (options.consoleBase ?? DEFAULT_CONSOLE_BASE).replace(/\/+$/, ""),
     userAgent: options.userAgent,
     extraHeaders: options.extraHeaders,
     usageUrl: options.usageUrl,
-    keyPreference: preference,
+    // Whether the Vibe attribution block rides each request. Measured
+    // (2026-12): the block is the billing switch and the key type is not —
+    // any key with it bills the Vibe allowance, any key without it the API
+    // allowance. Turn it off to spend the smaller API pool first.
+    attribution: options.attribution === undefined ? true : Boolean(options.attribution),
+    // keyPreference is obsolete: it assumed the key type picks the pool,
+    // which the attribution block overrides for every key type. Still
+    // accepted so old options files load; it no longer does anything.
   };
 }
 
@@ -105,18 +107,14 @@ const MistralVibePlugin = async (input, options = {}) => {
   }
 
   /**
-   * Which pool routing reads for this account, under the preference:
-   * "quota" counts every key's own pool (routing balances by what is
-   * left), while "vibe"/"api" count only the preferred type's pool — the
-   * other type gets "none", its windows all aside: shown on the card but
-   * never pulling traffic, still there for failover once the preferred
-   * pool is spent.
+   * Which pool routing reads for this account: the one this proxy's traffic
+   * actually bills, which the attribution block decides — the Vibe pool with
+   * it on, the API pool with it off, for every key type (measured 2026-12:
+   * the block is the billing switch, the key type only gates model access).
+   * The other pool rides along as an aside window: shown on the card, never
+   * pulling traffic, since only out-of-band usage (a direct API call, Studio)
+   * consumes it.
    */
-  function countingPool(keyType, preference) {
-    if (preference === "quota") return "all";
-    const own = poolForKeyType(keyType);
-    return own === poolForKeyType(preference) ? own : "none";
-  }
 
   return {
     config: async (cfg) => {
@@ -195,7 +193,7 @@ const MistralVibePlugin = async (input, options = {}) => {
             const method = init?.method ?? (input instanceof Request ? input.method : "GET");
             if (method.toUpperCase() === "POST" && new URL(url).pathname.replace(/\/+$/, "").endsWith("/chat/completions")) {
               if (body === undefined && input instanceof Request) body = await input.clone().text();
-              if (typeof body === "string") body = JSON.stringify(prepareVibeRequest(JSON.parse(body)));
+              if (typeof body === "string") body = JSON.stringify(prepareVibeRequest(JSON.parse(body), { attribution: opts.attribution }));
             }
             const headers = sanitizeHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined), {
               apiKey,
@@ -258,7 +256,7 @@ const MistralVibePlugin = async (input, options = {}) => {
           }
           const windows = budgetToWindows(
             billing.budget,
-            countingPool(keyType, opts.keyPreference)
+            poolForAttribution(opts.attribution)
           );
           if (!windows.length) return plan ? { plan } : {};
           return { plan, windows };

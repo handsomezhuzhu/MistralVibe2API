@@ -259,29 +259,24 @@ magpie provider test mistral-vibe
 | `userAgent` | 覆盖伪装的 User-Agent |
 | `extraHeaders` | 额外上游头，如 `{"origin": "https://chat.mistral.ai"}` |
 | `usageUrl` | 可选用量查询地址，返回 `{plan, used, limit}`；Mistral 没有公开的按 key 用量 API，默认不查 |
-| `keyPreference` | 路由偏好：`"vibe"`（默认，Vibe key 优先）/ `"api"`（API key 优先）/ `"quota"`（按各自额度余额均衡） |
+| `attribution` | 计费池开关（默认 `true`）：`true` = 请求带 Vibe 归属块，**流量记 Vibe 池（$300）**；`false` = 不带，流量记 API 池（$30）。实测对 Vibe key 和 API key 都生效——归属块才是计费开关，key 类型只管模型门控 |
+| `keyPreference` | **已废弃**（2026-12 实测推翻其前提：计费池由归属块决定，与 key 类型无关）。仍被接受但无任何效果；旧配置里删掉即可 |
 
-## Key 类型识别与路由策略
+## Key 类型识别与计费归属
 
-Mistral 有两种 key（同一账户下两条额度池）：**Vibe key**（`chat.mistral.ai/code/extensions` 创建，whoami 报 `plan_type: CHAT`，用量记 **Vibe 池**）和 **API key**（Console 创建，`plan_type: API`，用量记 **API 池**）。计量归属由 key 类型决定，客户端指纹改不了（已实测）。
+Mistral 有两种 key：**Vibe key**（`chat.mistral.ai/code/extensions` 创建，whoami 报 `plan_type: CHAT`）和 **API key**（Console 创建，`plan_type: API`）。**2026-12 实测修正：计量归属由请求体的归属 metadata 决定，不由 key 类型决定**——API key 带归属块一样记 Vibe 池，Vibe key 不带一样记 API 池（上方矩阵）。key 类型只影响**模型门控**（免费 Vibe key 只能调 `*-vibe-free` 变体，API key 调不了 vibe-free 变体，其余 403 `tier_not_allowed`）。
 
 插件因此：
 
 1. **登录时识别并标注**：`authorize` 调 whoami 判定类型，账号显示为 `vibe · …1f01` / `api · …1LwX`，类型存入 `metadata.keyType`；key 被拒时明确报错，whoami 不可达时按 `unknown` 接纳（不影响使用）
-2. **已有 key 自动补识别**：在插件升级前登录的账号没有 `metadata.keyType`，loader（首次使用）和 usage（额度读取）会调一次 whoami 补判，并写回账号——**每个 key 只问一次 whoami，不是每次读取都问**。写回用快照比对防竞态（识别期间账号被登出/刷新则放弃写入），写入失败不影响当次读取
-2. **usage 报该 key 真正消耗的额度池**：Vibe key 报 Vibe 池，API key 报 API 池；另一个池作为 `aside` 窗口展示（卡片可见、路由不读）
-3. **按 `keyPreference` 决定谁接流量**：
-   - `vibe`（默认）：Vibe key 的池计数，API key 全 aside（standby）——流量优先走 Vibe 池，**Vibe 池耗尽后自动故障切换到 API key**（窗口 renewal 后自动回来）
-   - `api`：反向
-   - `quota`：两种 key 各自的池都计数，路由按剩余额度均衡
+2. **已有 key 自动补识别**：在插件升级前登录的账号没有 `metadata.keyType`，loader（首次使用）和 usage（额度读取）会调一次 whoami 补判，并写回账号——**每个 key 只问一次 whoami**。写回用快照比对防竞态，写入失败不影响当次读取
+3. **usage 报归属块所选的池**：`attribution: true`（默认）时所有 key 的流量都记 Vibe 池，usage 就把 Vibe 池作为计数窗口（路由读它），API 池作为 `aside` 窗口（卡片可见、路由不读）；`attribution: false` 时反过来。magpie 的路由据此在多账号间按剩余额度排序
 
-只登录了一种 key 时偏好自动失效（唯一的账号照常服务），不会有"偏好导致无账号可用"的问题。
+### 在 magpie 里谁优先接流量（重要）
 
-### 偏好怎么在 magpie 路由里生效（重要）
+**插件不注册自定义路由策略，走的是 usage 窗口通道**：每个账号报"自己的流量真正消耗的那个池"，magpie 内置策略按剩余额度排序。源码验证过自定义策略拿到的 seats 里没有 key 类型（只有 `key/account/known/used/soon/...`），而归属块让池的选择与 key 类型无关，所以窗口通道是唯一且足够的机制。
 
-**这不是插件注册的自定义路由策略，而是 usage 窗口通道**：非偏好类型的 key 所有窗口都标 `aside`（magpie 文档：aside 窗口"展示但路由永不读"），于是内置策略把它当作"用量未知"的座位。源码验证过自定义策略拿到的 seats 里没有 key 类型（只有 `key/account/known/used/soon/...`），所以按 key 类型偏好只能走这个通道。
-
-生效前提：**provider / 分组 / 网关 key 的路由必须是会读窗口的策略**——`smart`（默认）、`usage`、`pace` 或 `drain`。若被设成 `order` 或 `rotate`，窗口不被读取，偏好退化成账号列表顺序：
+生效前提：**provider / 分组 / 网关 key 的路由必须是会读窗口的策略**——`smart`（默认）、`usage`、`pace` 或 `drain`。若被设成 `order` 或 `rotate`，窗口不被读取，排序退化成账号列表顺序：
 
 ```bash
 magpie gateway-key routing <key-id>   # 查看/设置网关 key 的路由
@@ -290,14 +285,19 @@ magpie group list                     # 查看含 mistral-vibe 模型的分组�
 
 默认 `smart` 下的行为（阈值来自 magpie 源码 `LowShare=90` / `SpentShare=98`）：
 
-| 偏好池用量 | 行为 |
+| 计数池用量 | 行为 |
 | --- | --- |
-| < 90% | 偏好类型的 key 接流量 |
-| 90%–98% | 自动切到 standby key（留余量） |
-| ≥ 98% | standby 服务 |
-| 月初重置 | 自动切回偏好类型 |
+| < 90% | 有余量的账号接流量 |
+| 90%–98% | 自动切到下一个账号（留余量） |
+| ≥ 98% | 其余账号服务 |
+| 月初重置 | 自动切回 |
 
-想"榨干偏好池再切换"用 `drain` 路由（约 98% 才换）。
+**多账号场景**：
+
+- **同账户的多把 key**（如 Vibe key + API key）：都报同一个 Vibe 池 → 窗口相同 → magpie 平局，按账号列表顺序轮转；谁接流量都消耗同一个池（attribution on 时）。403 `tier_not_allowed`（模型门控不匹配）自动故障切换到另一把
+- **不同账户的 key**：各自报自己账户的 Vibe 池 → magpie 按剩余额度优先用最空的账户 → 一个账户的 Vibe 池耗尽自动切下一个
+
+想"榨干一个池再切换"用 `drain` 路由（约 98% 才换）。
 
 模型列表：插件启动时带一份静态目录，严格对齐 Vibe 表面（`mistral-vibe-cli-latest` 等 CLI 线报名 + 目录里的 6 个模型），登录后先向上游 `/v1/model-catalog?surface=vibe-code`（CLI 同款目录）合并账号实际可用的模型，失败再退 `/v1/models`，再失败用静态目录。
 

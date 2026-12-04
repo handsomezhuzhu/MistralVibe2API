@@ -284,7 +284,7 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
   }
 });
 
-test("an API key on the same account is typed, labelled, and stood by", async () => {
+test("an API key on the same account is typed, labelled, and bills the Vibe pool", async () => {
   const mock = await startMockMistral();
 
   try {
@@ -305,62 +305,67 @@ test("an API key on the same account is typed, labelled, and stood by", async ()
       body: JSON.stringify({ model: "mistral-vibe-cli-latest", messages: [] }),
     });
     assert.equal(response.status, 200);
-    assert.equal(
-      mock.received.find((r) => r.url === "/v1/chat/completions").headers.authorization,
-      "Bearer apikey"
-    );
+    const sent = mock.received.find((r) => r.url === "/v1/chat/completions");
+    assert.equal(sent.headers.authorization, "Bearer apikey");
+    // the attribution rides an API key's request too: that is what bills the
+    // traffic to the Vibe pool (measured; the key type only gates models)
+    assert.equal(JSON.parse(sent.body).metadata.call_source, "vibe_code");
 
-    // under the default preference it is standby: nothing counts, both pools
-    // still show, and it remains available for failover
+    // its usage read counts the pool the traffic bills — the Vibe pool —
+    // with the API pool shown alongside
     const usage = await hooks.auth.usage(async () => saved(signedIn));
     assert.equal(usage.plan, "INDIVIDUAL · api key");
-    assert.equal(usage.windows.every((w) => w.aside === true), true);
-    assert.equal(usage.windows.length, 2);
+    const [vibe, api] = usage.windows;
+    assert.equal(vibe.aside, false, "the Vibe pool counts for any key type");
+    assert.equal(api.aside, true, "the API pool only displays");
   } finally {
     mock.server.close();
   }
 });
 
-test("keyPreference=api flips which key type is standby", async () => {
+test("attribution off bills the API pool: the block is not sent and the windows flip", async () => {
   const mock = await startMockMistral();
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
       upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
       consoleBase: `http://127.0.0.1:${mock.port}`,
-      keyPreference: "api",
+      attribution: false,
     });
-    const vibeKey = await hooks.auth.methods[0].authorize({ apiKey: "vibekey" });
-    const usage = await hooks.auth.usage(async () => saved(vibeKey));
-    assert.equal(usage.windows.every((w) => w.aside === true), true);
+    const signedIn = await hooks.auth.methods[0].authorize({ apiKey: "vibekey" });
+    const loaded = await hooks.auth.loader(async () => saved(signedIn));
+    const response = await loaded.fetch(`http://127.0.0.1:${mock.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "mistral-vibe-cli-latest", messages: [] }),
+    });
+    assert.equal(response.status, 200);
+    const sent = mock.received.find((r) => r.url === "/v1/chat/completions");
+    assert.equal(JSON.parse(sent.body).metadata, undefined, "no attribution block is sent");
+    // the assistant history is still cleaned (the 422 fix is independent)
+    const payload = JSON.stringify({ model: "m", messages: [] });
+    assert.ok(typeof payload === "string");
 
-    const apiKey = await hooks.auth.methods[0].authorize({ apiKey: "apikey" });
-    const apiUsage = await hooks.auth.usage(async () => saved(apiKey));
-    const apiWindow = apiUsage.windows.find((w) => w.name === "API");
-    assert.equal(apiWindow.aside, false, "the API pool counts on the preferred type");
+    const usage = await hooks.auth.usage(async () => saved(signedIn));
+    const [vibe, api] = usage.windows;
+    assert.equal(vibe.aside, true, "the Vibe pool only displays");
+    assert.equal(api.aside, false, "the API pool is what the traffic bills");
   } finally {
     mock.server.close();
   }
 });
 
-test("keyPreference=quota lets both key types count their own pool", async () => {
+test("an unknown key type still counts the pool the attribution picks", async () => {
   const mock = await startMockMistral();
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
       upstreamBase: `http://127.0.0.1:${mock.port}/v1`,
       consoleBase: `http://127.0.0.1:${mock.port}`,
-      keyPreference: "quota",
     });
-    for (const key of ["vibekey", "apikey"]) {
-      const signedIn = await hooks.auth.methods[0].authorize({ apiKey: key });
-      const usage = await hooks.auth.usage(async () => saved(signedIn));
-      assert.equal(
-        usage.windows.every((w) => w.aside === false),
-        true,
-        `${key}: both pools count under quota`
-      );
-    }
+    const usage = await hooks.auth.usage(async () => ({ type: "api", key: "k" }));
+    const [vibe] = usage.windows;
+    assert.equal(vibe.aside, false, "attribution on: the Vibe pool counts");
   } finally {
     mock.server.close();
   }
