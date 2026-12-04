@@ -80,7 +80,10 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal(seen[0].headers.accept, "text/event-stream");
     assert.equal(seen[0].url, "/v1/chat/completions");
     assert.equal(JSON.parse(seen[0].body).model, "mistral-medium-latest");
-    assert.deepEqual(JSON.parse(seen[0].body).metadata, { call_source: "vibe_code", session: "keep" });
+    const sentMetadata = JSON.parse(seen[0].body).metadata;
+    assert.equal(sentMetadata.call_source, "vibe_code");
+    assert.equal(sentMetadata.session, "keep");
+    assert.equal(sentMetadata.host_kind, "local", "the attribution rides along");
     assert.deepEqual(JSON.parse(seen[0].body).messages, [{ role: "assistant", content: "previous" }]);
 
     const request = new Request(`${loaded.baseURL}/chat/completions`, {

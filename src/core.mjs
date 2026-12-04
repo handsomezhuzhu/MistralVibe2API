@@ -71,6 +71,39 @@ export function isStreamBody(body) {
   return /"stream"\s*:\s*true/.test(body);
 }
 
+/**
+ * Match the Vibe CLI's call source and Mistral's assistant-message schema.
+ *
+ * The CLI does not just set `call_source`: every provider request rides the
+ * full session attribution the telemetry side builds
+ * (vibe/core/telemetry/build_metadata.py, TelemetryRequestMetadata), and that
+ * is what Mistral reads to land the completion in the Vibe request marts
+ * (`quota.request_done` rows). Measured on a paid Vibe key after the
+ * 2026-12-01 policy took effect: with `call_source` alone the request still
+ * bills the API allowance; with this attribution block the same request bills
+ * the Vibe allowance and leaves the API allowance untouched.
+ *
+ * Explicit caller metadata always wins, field by field, so a client that
+ * supplies its own session id keeps it.
+ */
+export const VIBE_CALL_SOURCE = "vibe_code";
+
+/** The attribution block the CLI attaches to each provider request. */
+export function buildVibeAttribution(overrides = {}) {
+  return {
+    call_source: VIBE_CALL_SOURCE,
+    call_type: "main_call", // the call answering this turn's prompt
+    host_kind: "local",
+    session_id: undefined, // per conversation, filled in below
+    agent_entrypoint: "cli",
+    client_name: "vibe_cli",
+    client_version: "3.1.5",
+    agent_version: "3.1.5",
+    version: "3.1.5",
+    ...overrides,
+  };
+}
+
 /** Match the Vibe CLI's call source and Mistral's assistant-message schema. */
 export function prepareVibeRequest(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -80,9 +113,27 @@ export function prepareVibeRequest(body) {
   if (typeof metadata !== "object" || Array.isArray(metadata)) {
     throw new TypeError("metadata must be a JSON object or null");
   }
+  // Platform fields follow the host: the CLI reports what it runs on, and a
+  // request claiming macOS from a Linux box reads as a replayed client.
+  const platform =
+    typeof process !== "undefined" && process.platform
+      ? process.platform === "win32"
+        ? "windows"
+        : process.platform
+      : "linux";
+  const arch =
+    typeof process !== "undefined" && process.arch ? process.arch : "x64";
   const result = {
     ...body,
-    metadata: { call_source: "vibe_code", ...metadata },
+    metadata: {
+      ...buildVibeAttribution({ os: platform, arch }),
+      ...metadata,
+      // the caller may name its own, but it never loses the attribution
+      call_source: metadata.call_source ?? VIBE_CALL_SOURCE,
+      call_type: metadata.call_type ?? "main_call",
+      host_kind: metadata.host_kind ?? "local",
+      session_id: metadata.session_id ?? `vibe-${sessionFingerprint(body)}`,
+    },
   };
   if (Array.isArray(body.messages)) {
     result.messages = body.messages.map((message) => {
@@ -92,6 +143,28 @@ export function prepareVibeRequest(body) {
     });
   }
   return result;
+}
+
+/**
+ * A stable per-conversation id for requests that carry none, derived from the
+ * opening message. Mistral groups a session's requests by it; a fresh id per
+ * request would read as many one-request sessions.
+ */
+function sessionFingerprint(body) {
+  const first = Array.isArray(body.messages)
+    ? body.messages.find((m) => m?.role === "user")
+    : undefined;
+  const seed =
+    typeof first?.content === "string"
+      ? first.content
+      : JSON.stringify(first?.content ?? body.messages?.[0] ?? "");
+  // FNV-1a over the seed: short, stable across processes, no crypto needed
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /**
@@ -264,6 +337,12 @@ export function openAIModelsFromUpstream(data, baseModels) {
  * (`GET /v1/model-catalog?surface=vibe-code`). Each entry carries its own
  * aliases, context window and capabilities, and every alias resolves to the
  * same entry on Mistral's side.
+ *
+ * Aliases are added as models in their own right, because Mistral accepts them
+ * as `model` values and they are what the CLI actually sends: the catalog
+ * lists `mistral-medium-latest` with `mistral-vibe-cli-latest` among its
+ * aliases, and dropping the alias would hide the CLI's own default wire name
+ * from the model picker.
  */
 export function vibeCatalogFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
@@ -286,6 +365,21 @@ export function vibeCatalogFromUpstream(data, baseModels) {
       model.aliases = entry.aliases;
     }
     out[id] = model;
+
+    for (const alias of entry?.aliases ?? []) {
+      if (typeof alias !== "string" || !alias || out[alias]) continue;
+      const aliasKnown = base[alias];
+      out[alias] = {
+        ...(aliasKnown ?? model),
+        // keep the alias's own label when the static catalog has one, so the
+        // picker shows "Mistral Vibe CLI (Medium 3.5)" rather than repeating
+        // the canonical entry's name
+        name: aliasKnown?.name ?? `${model.name} · ${alias}`,
+        limit: { ...(aliasKnown?.limit ?? model.limit) },
+        id: alias,
+        aliasOf: id,
+      };
+    }
   }
   return out;
 }

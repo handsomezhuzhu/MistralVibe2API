@@ -28,21 +28,72 @@ test("prepareVibeRequest preserves metadata and tool history without mutating in
     ],
   };
   const original = structuredClone(body);
-  const expected = structuredClone(body);
-  expected.metadata.call_source = "vibe_code";
-  delete expected.messages[1].reasoning_content;
-  delete expected.messages[1].reasoning;
-  delete expected.messages[3].reasoning_content;
-  assert.deepEqual(prepareVibeRequest(body), expected);
+  const prepared = prepareVibeRequest(body);
+
+  // the caller's own metadata survives, the attribution rides alongside it
+  assert.equal(prepared.metadata.call_source, "vibe_code");
+  assert.equal(prepared.metadata.session, "keep");
+  // Mistral rejects reasoning fields on assistant messages (422)
+  assert.deepEqual(prepared.messages[1], {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+  });
+  assert.deepEqual(prepared.messages[3], { role: "assistant", content: "answer" });
+  // other roles keep their fields
+  assert.equal(prepared.messages[0].reasoning, "keep");
+  assert.equal(prepared.messages[2].reasoning, "keep");
+  // the input is untouched
   assert.deepEqual(body, original);
 });
 
-test("prepareVibeRequest defaults missing metadata and preserves explicit call_source", () => {
-  for (const body of [{}, { metadata: null }]) {
-    assert.deepEqual(prepareVibeRequest(body).metadata, { call_source: "vibe_code" });
-  }
-  assert.deepEqual(prepareVibeRequest({ metadata: { call_source: "custom", session: "keep" } }).metadata,
-    { call_source: "custom", session: "keep" });
+test("prepareVibeRequest rides the full CLI attribution block", () => {
+  const { metadata } = prepareVibeRequest({
+    messages: [{ role: "user", content: "hello" }],
+  });
+  // what the CLI's TelemetryRequestMetadata carries
+  assert.equal(metadata.call_source, "vibe_code");
+  assert.equal(metadata.call_type, "main_call");
+  assert.equal(metadata.host_kind, "local");
+  assert.equal(metadata.agent_entrypoint, "cli");
+  assert.equal(metadata.client_name, "vibe_cli");
+  assert.equal(metadata.client_version, "3.1.5");
+  assert.equal(metadata.agent_version, "3.1.5");
+  assert.equal(metadata.version, "3.1.5");
+  assert.ok(metadata.os, "reports the host OS");
+  assert.ok(metadata.arch, "reports the host arch");
+  assert.match(metadata.session_id, /^vibe-[0-9a-f]{8}$/);
+});
+
+test("the session id is stable across requests of one conversation", () => {
+  const conversation = [
+    { role: "user", content: "the first question" },
+    { role: "assistant", content: "an answer" },
+    { role: "user", content: "a follow-up" },
+  ];
+  const a = prepareVibeRequest({ messages: conversation }).metadata.session_id;
+  const b = prepareVibeRequest({ messages: conversation.slice(0, 1) }).metadata.session_id;
+  assert.equal(a, b, "same opening message, same session");
+  const other = prepareVibeRequest({
+    messages: [{ role: "user", content: "a different question" }],
+  }).metadata.session_id;
+  assert.notEqual(a, other, "another conversation gets another session");
+});
+
+test("prepareVibeRequest keeps explicit caller metadata field by field", () => {
+  const { metadata } = prepareVibeRequest({
+    messages: [{ role: "user", content: "hi" }],
+    metadata: { call_source: "custom", session_id: "my-session", call_type: "secondary_call" },
+  });
+  assert.equal(metadata.call_source, "custom", "an explicit call source wins");
+  assert.equal(metadata.session_id, "my-session", "an explicit session wins");
+  assert.equal(metadata.call_type, "secondary_call");
+  // fields the caller left out still get the attribution
+  assert.equal(metadata.host_kind, "local");
+  assert.equal(metadata.client_name, "vibe_cli");
+});
+
+test("prepareVibeRequest rejects malformed metadata", () => {
   for (const metadata of ["invalid", 1, true, []]) {
     assert.throws(() => prepareVibeRequest({ metadata }), /metadata must/);
   }
@@ -188,6 +239,28 @@ test("vibeCatalogFromUpstream reads the Vibe-surface catalog", async () => {
     "mistral-vibe-cli-latest",
   ]);
   assert.equal(merged["brand-new"].limit.context, 999999);
+});
+
+test("vibeCatalogFromUpstream offers aliases as selectable models", async () => {
+  const { vibeCatalogFromUpstream } = await import("../src/core.mjs");
+  const merged = vibeCatalogFromUpstream({
+    models: [
+      {
+        id: "mistral-medium-latest",
+        label: "Mistral Medium 3.5",
+        aliases: ["mistral-medium", "mistral-vibe-cli-latest"],
+        max_context_length: 262144,
+      },
+    ],
+  });
+  // Mistral accepts the alias as a model value, and it is what the CLI sends
+  for (const alias of ["mistral-medium", "mistral-vibe-cli-latest"]) {
+    assert.ok(merged[alias], `${alias} is offered`);
+    assert.equal(merged[alias].aliasOf, "mistral-medium-latest");
+    assert.equal(merged[alias].limit.context, 262144, "inherits the context window");
+  }
+  // the static catalog's own name for a known alias is kept
+  assert.match(merged["mistral-vibe-cli-latest"].name, /Vibe CLI/);
 });
 
 test("the catalog ships the Vibe CLI wire names", () => {

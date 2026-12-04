@@ -172,7 +172,9 @@ test("POST /v1/chat/completions passes non-streaming replies through", async () 
     assert.equal(json.choices[0].message.content, "Hello there");
     assert.equal(upstream.received[0].headers.accept, "application/json");
     const sent = JSON.parse(upstream.received[0].body);
-    assert.deepEqual(sent.metadata, { call_source: "vibe_code", session: "keep" });
+    assert.equal(sent.metadata.call_source, "vibe_code");
+    assert.equal(sent.metadata.session, "keep");
+    assert.equal(sent.metadata.host_kind, "local", "the attribution rides along");
     assert.deepEqual(sent.messages, [{ role: "assistant", content: "previous" }]);
   } finally {
     proxy.server.close();
