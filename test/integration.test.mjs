@@ -12,11 +12,14 @@
  */
 
 import assert from "node:assert/strict";
+import { listenLocal } from "./listen.mjs";
+import { createMockServer, stopServer } from "./mock-server.mjs";
 import http from "node:http";
 import { test } from "node:test";
 
 import plugin from "../index.mjs";
 import { VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+
 
 const mockClient = {
   auth: { set: async () => {}, remove: async () => {} },
@@ -29,9 +32,9 @@ function saved(signedIn) {
 }
 
 /** One mock serving the console (whoami) and the API (billing, models, chat). */
-function startMockMistral() {
+async function startMockMistral() {
   const received = [];
-  const server = http.createServer((req, res) => {
+  const server = createMockServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
@@ -166,11 +169,8 @@ function startMockMistral() {
       res.end();
     });
   });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () =>
-      resolve({ server, received, port: server.address().port })
-    );
-  });
+  const port = await listenLocal(server, 40000);
+  return { server, received, port };
 }
 
 test("a Vibe key signs in, chats through the loader, and reads its pool", async () => {
@@ -280,7 +280,7 @@ test("a Vibe key signs in, chats through the loader, and reads its pool", async 
     assert.equal(api.name, "API");
     assert.equal(api.aside, true);
   } finally {
-    mock.server.close();
+    await stopServer(mock.server);
   }
 });
 
@@ -319,7 +319,7 @@ test("an API key on the same account is typed, labelled, and bills the Vibe pool
     assert.equal(vibe.aside, false, "the Vibe pool counts for any key type");
     assert.equal(api.aside, true, "the API pool only displays");
   } finally {
-    mock.server.close();
+    await stopServer(mock.server);
   }
 });
 
@@ -351,7 +351,7 @@ test("attribution off bills the API pool: the block is not sent and the windows 
     assert.equal(vibe.aside, true, "the Vibe pool only displays");
     assert.equal(api.aside, false, "the API pool is what the traffic bills");
   } finally {
-    mock.server.close();
+    await stopServer(mock.server);
   }
 });
 
@@ -367,6 +367,6 @@ test("an unknown key type still counts the pool the attribution picks", async ()
     const [vibe] = usage.windows;
     assert.equal(vibe.aside, false, "attribution on: the Vibe pool counts");
   } finally {
-    mock.server.close();
+    await stopServer(mock.server);
   }
 });

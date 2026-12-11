@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import os from "node:os";
 import { test } from "node:test";
 
 import {
+  hostFacts,
   isStreamBody,
   loadConfig,
   mapModel,
@@ -12,6 +14,7 @@ import {
   resolveApiKey,
   sanitizeHeaders,
   UPSTREAM_BASE,
+  VIBE_CLI_VERSION,
   VIBE_SDK_USER_AGENT,
 } from "../src/core.mjs";
 
@@ -57,12 +60,33 @@ test("prepareVibeRequest rides the full CLI attribution block", () => {
   assert.equal(metadata.host_kind, "local");
   assert.equal(metadata.agent_entrypoint, "cli");
   assert.equal(metadata.client_name, "vibe_cli");
-  assert.equal(metadata.client_version, "3.1.5");
-  assert.equal(metadata.agent_version, "3.1.5");
-  assert.equal(metadata.version, "3.1.5");
+  // the CLI release the block reports (v3.2.3's __version__)
+  assert.equal(metadata.client_version, VIBE_CLI_VERSION);
+  assert.equal(metadata.agent_version, VIBE_CLI_VERSION);
+  assert.equal(metadata.version, VIBE_CLI_VERSION);
   assert.ok(metadata.os, "reports the host OS");
   assert.ok(metadata.arch, "reports the host arch");
+  assert.equal(metadata.arch, metadata.arch.toLowerCase(), "arch is lower-case");
   assert.match(metadata.session_id, /^vibe-[0-9a-f]{8}$/);
+});
+
+test("the attribution block's version can be pinned to an older CLI", () => {
+  const { metadata } = prepareVibeRequest(
+    { messages: [{ role: "user", content: "hello" }] },
+    { version: "3.1.5" }
+  );
+  assert.equal(metadata.version, "3.1.5");
+  assert.equal(metadata.agent_version, "3.1.5");
+  assert.equal(metadata.client_version, "3.1.5");
+});
+
+test("hostFacts reports this host the way the CLI does", () => {
+  const facts = hostFacts();
+  assert.equal(facts.os, process.platform === "win32" ? "windows" : process.platform);
+  assert.equal(facts.arch, process.arch.toLowerCase());
+  // os.release() is the kernel version on Windows and the product version on
+  // macOS, which is what get_platform_version() reports
+  assert.equal(facts.os_version, os.release());
 });
 
 test("the session id is stable across requests of one conversation", () => {
@@ -264,29 +288,35 @@ test("vibeCatalogFromUpstream offers aliases as selectable models", async () => 
 });
 
 test("the catalog ships the Vibe CLI wire names", () => {
-  // The harness's LocalModelRoute default; usage is attributed per model.
+  // what the CLI sends: `mistral-large-4-0` is its built-in default since
+  // v3.2.0, and its utility calls still name `mistral-vibe-cli-fast`
+  assert.equal(MODELS["mistral-large-4-0"].limit.context, 1048576);
   assert.ok(MODELS["mistral-vibe-cli-latest"]);
   assert.ok(MODELS["mistral-vibe-cli-with-tools"]);
   assert.ok(MODELS["mistral-vibe-cli-fast"]);
-  assert.equal(MODELS["mistral-large-4-0"].limit.context, 1048576);
 });
 
 test("loadConfig reads env with sane defaults", () => {
   const config = loadConfig({});
   assert.equal(config.upstreamBase, UPSTREAM_BASE);
   assert.equal(config.userAgent, VIBE_SDK_USER_AGENT);
+  assert.equal(config.vibeVersion, VIBE_CLI_VERSION);
   assert.equal(config.apiKey, null);
   assert.equal(config.allowClientKey, false);
 
   const custom = loadConfig({
     MISTRAL_API_KEY: "k",
     VIBE_USER_AGENT: "ua/1.0",
+    VIBE_CLI_VERSION: "3.1.5",
     VIBE_EXTRA_HEADERS: '{"x-tenant":"acme"}',
     ALLOW_CLIENT_KEY: "1",
     MODEL_MAP: '{"fast":"deepseek-v4-1-flash-1017"}',
   });
   assert.equal(custom.apiKey, "k");
   assert.equal(custom.userAgent, "ua/1.0");
+  assert.equal(custom.vibeVersion, "3.1.5");
+  // an empty override falls back to the tracked release, like VIBE_USER_AGENT
+  assert.equal(loadConfig({ VIBE_CLI_VERSION: "" }).vibeVersion, VIBE_CLI_VERSION);
   assert.deepEqual(custom.extraHeaders, { "x-tenant": "acme" });
   assert.equal(custom.allowClientKey, true);
   assert.deepEqual(custom.modelMap, { fast: "deepseek-v4-1-flash-1017" });
@@ -446,6 +476,56 @@ test("identifyKey reads the plan_type the whoami endpoint reports", async () => 
     } finally {
       upstream.close();
     }
+  }
+});
+
+test("identifyKey retries a dropped connection, not an answer", async () => {
+  const { identifyKey } = await import("../src/core.mjs");
+  let calls = 0;
+  // The first connection is destroyed before any response — what a lost
+  // keep-alive race looks like to fetch.
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      calls += 1;
+      if (calls === 1) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ plan_type: "CHAT", plan_name: "FREE" }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  try {
+    const info = await identifyKey("k", {
+      consoleBase: `http://127.0.0.1:${upstream.address().port}`,
+    });
+    assert.equal(calls, 2, "the transport error is retried once");
+    assert.equal(info.keyType, "vibe");
+  } finally {
+    upstream.close();
+  }
+
+  // An HTTP answer is final: a refused key is asked once and reported as is.
+  let refused = 0;
+  const denying = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      refused += 1;
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: "Invalid API Key" }));
+    });
+  });
+  await new Promise((r) => denying.listen(0, "127.0.0.1", r));
+  try {
+    const info = await identifyKey("k", {
+      consoleBase: `http://127.0.0.1:${denying.address().port}`,
+    });
+    assert.equal(refused, 1, "an answer is not retried");
+    assert.equal(info.status, 401);
+  } finally {
+    denying.close();
   }
 });
 

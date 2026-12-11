@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
+
 import { test } from "node:test";
 import http from "node:http";
 
 import { createProxyServer } from "../src/server.mjs";
-import { loadConfig, VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { loadConfig, VIBE_CLI_VERSION, VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { listenLocal } from "./listen.mjs";
+import { createMockServer, stopServer } from "./mock-server.mjs";
 
 /** Mock Mistral upstream: records requests, answers OpenAI-style. */
-function startMockUpstream() {
+async function startMockUpstream() {
   const received = [];
-  const server = http.createServer((req, res) => {
+  const server = createMockServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
@@ -85,11 +88,8 @@ function startMockUpstream() {
       );
     });
   });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      resolve({ server, received, port: server.address().port });
-    });
-  });
+  const port = await listenLocal(server);
+  return { server, received, port };
 }
 
 async function startProxy(upstreamPort, extraEnv = {}) {
@@ -99,9 +99,11 @@ async function startProxy(upstreamPort, extraEnv = {}) {
     QUIET: "1",
     ...extraEnv,
   });
+  // Only the port the OS just granted this process's mock can race, so start
+  // the proxy's own search from the port after it.
   const server = createProxyServer(config);
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { server, port: server.address().port };
+  const port = await listenLocal(server, upstreamPort + 1);
+  return { server, port };
 }
 
 async function readAll(res) {
@@ -151,8 +153,8 @@ test("POST /v1/chat/completions streams through with the Vibe fingerprint", asyn
     assert.equal(seen.headers.accept, "text/event-stream");
     assert.equal(JSON.parse(seen.body).model, "mistral-medium-latest");
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -175,10 +177,14 @@ test("POST /v1/chat/completions passes non-streaming replies through", async () 
     assert.equal(sent.metadata.call_source, "vibe_code");
     assert.equal(sent.metadata.session, "keep");
     assert.equal(sent.metadata.host_kind, "local", "the attribution rides along");
+    // the block names the CLI release it copies (v3.2.3 as of this release)
+    assert.equal(sent.metadata.version, VIBE_CLI_VERSION);
+    assert.equal(sent.metadata.agent_version, VIBE_CLI_VERSION);
+    assert.equal(sent.metadata.client_version, VIBE_CLI_VERSION);
     assert.deepEqual(sent.messages, [{ role: "assistant", content: "previous" }]);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -195,20 +201,20 @@ test("POST /v1/chat/completions rejects invalid metadata before calling upstream
     assert.match((await res.json()).error.message, /metadata must/);
     assert.equal(upstream.received.length, 0);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
 test("POST /v1/chat/completions forwards upstream errors verbatim", async () => {
-  const failing = http.createServer((req, res) => {
+  const failing = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       res.writeHead(429, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: "rate limited", type: "rate_limit" } }));
     });
   });
-  await new Promise((r) => failing.listen(0, "127.0.0.1", r));
+  await listenLocal(failing);
   const proxy = await startProxy(failing.address().port);
 
   try {
@@ -221,8 +227,8 @@ test("POST /v1/chat/completions forwards upstream errors verbatim", async () => 
     const json = await res.json();
     assert.equal(json.error.message, "rate limited");
   } finally {
-    proxy.server.close();
-    failing.close();
+    await stopServer(proxy.server);
+    await stopServer(failing);
   }
 });
 
@@ -270,8 +276,8 @@ test("POST /v1/messages converts streaming Anthropic traffic", async () => {
     assert.equal(sent.messages[1].content, "hi");
     assert.equal(sent.metadata.call_source, "vibe_code");
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -298,8 +304,8 @@ test("POST /v1/messages converts non-streaming Anthropic traffic", async () => {
     assert.equal(json.stop_reason, "end_turn");
     assert.deepEqual(json.usage, { input_tokens: 9, output_tokens: 4 });
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -321,8 +327,8 @@ test("POST /v1/messages/count_tokens estimates without calling upstream", async 
     assert.equal(json.input_tokens, 100);
     assert.equal(upstream.received.length, 0);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -339,20 +345,20 @@ test("GET /v1/models proxies the upstream list", async () => {
     assert.equal(json.data[0].id, "mistral-medium-latest");
     assert.equal(upstream.received[0].headers["user-agent"], VIBE_SDK_USER_AGENT);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
 test("GET /v1/models falls back to the static catalog when upstream fails", async () => {
-  const dead = http.createServer((req, res) => {
+  const dead = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       res.writeHead(500);
       res.end("nope");
     });
   });
-  await new Promise((r) => dead.listen(0, "127.0.0.1", r));
+  await new Promise((r) => listenLocal(dead).then(r));
   const proxy = await startProxy(dead.address().port);
 
   try {
@@ -362,8 +368,8 @@ test("GET /v1/models falls back to the static catalog when upstream fails", asyn
     assert.ok(json.data.some((m) => m.id === "mistral-medium-latest"));
     assert.ok(json.data.some((m) => m.id === "deepseek-v4-1-flash-1017"));
   } finally {
-    proxy.server.close();
-    dead.close();
+    await stopServer(proxy.server);
+    await stopServer(dead);
   }
 });
 
@@ -373,10 +379,10 @@ test("requests without any key are rejected with 401", async () => {
     QUIET: "1",
   });
   const server = createProxyServer(config);
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = await listenLocal(server, 20100);
 
   try {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "m", messages: [] }),
@@ -385,7 +391,7 @@ test("requests without any key are rejected with 401", async () => {
     const json = await res.json();
     assert.match(json.error.message, /API key/);
   } finally {
-    server.close();
+    await stopServer(server);
   }
 });
 
@@ -397,7 +403,7 @@ test("GET /health reports the service", async () => {
     const json = await res.json();
     assert.equal(json.service, "mistral-vibe-2api");
   } finally {
-    proxy.server.close();
+    await stopServer(proxy.server);
   }
 });
 
@@ -415,8 +421,8 @@ test("MODEL_MAP rewrites the model before it reaches Mistral", async () => {
     });
     assert.equal(JSON.parse(upstream.received[0].body).model, "deepseek-v4-1-flash-1017");
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -449,8 +455,8 @@ test("GET /usage reports local stats plus the live billing read", async () => {
     assert.equal(json.billing.subscription.plan_name, "INDIVIDUAL");
     assert.equal(json.billing.budget.vibe_budget.initial_budget, 300);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });
 
@@ -475,7 +481,7 @@ test("streaming completions count usage from the final chunk", async () => {
     assert.equal(usage.local.total.cached_input_tokens, 0);
     assert.equal(usage.local.total.cache_hit_rate, 0);
   } finally {
-    proxy.server.close();
-    upstream.server.close();
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
   }
 });

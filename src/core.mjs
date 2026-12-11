@@ -2,7 +2,7 @@
  * Shared core for MistralVibe2API.
  *
  * What the official Vibe CLI actually sends (verified against the
- * mistralai/mistral-vibe source, v3.1.5):
+ * mistralai/mistral-vibe source, v3.2.3):
  *
  *   POST https://api.mistral.ai/v1/chat/completions
  *   Authorization: Bearer <Vibe API key>          (key created at
@@ -31,6 +31,19 @@ export const UPSTREAM_ORIGIN = "https://api.mistral.ai";
  * version moves.
  */
 export const VIBE_SDK_USER_AGENT = "speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai";
+
+/**
+ * The Vibe CLI release whose attribution block we ride. It is the CLI's
+ * `vibe/__init__.py` `__version__`, and from v3.2.0 it rides every provider
+ * request as the block's `version`, `agent_version` and `client_version`
+ * (`vibe/core/telemetry/build_metadata.py`). Track it with the CLI: the
+ * attribution is what lands a completion in the Vibe request marts, and a
+ * block reporting an old CLI reads like a replayed client.
+ *
+ * Override with the VIBE_CLI_VERSION env var (or plugin option) when the
+ * release moves, the same way VIBE_USER_AGENT follows the SDK.
+ */
+export const VIBE_CLI_VERSION = "3.2.3";
 
 /**
  * The only headers forwarded from the client. Everything else the agent sent
@@ -103,6 +116,7 @@ export function poolForAttribution(attribution) {
 
 /** The attribution block the CLI attaches to each provider request. */
 export function buildVibeAttribution(overrides = {}) {
+  const version = overrides.version ?? VIBE_CLI_VERSION;
   return {
     call_source: VIBE_CALL_SOURCE,
     call_type: "main_call", // the call answering this turn's prompt
@@ -110,15 +124,59 @@ export function buildVibeAttribution(overrides = {}) {
     session_id: undefined, // per conversation, filled in below
     agent_entrypoint: "cli",
     client_name: "vibe_cli",
-    client_version: "3.1.5",
-    agent_version: "3.1.5",
-    version: "3.1.5",
+    client_version: version,
+    agent_version: version,
+    version,
     ...overrides,
   };
 }
 
-/** Match the Vibe CLI's call source and Mistral's assistant-message schema. */
-export function prepareVibeRequest(body, { attribution = true } = {}) {
+/**
+ * The host facts the CLI reports: `os`/`arch` straight from the runtime
+ * (`vibe/core/telemetry/build_metadata.py` reads
+ * `vibe/utils/platform.py get_platform_id()` and `platform.machine()`), and
+ * `os_version` from `get_platform_version()` — the kernel/OS version on
+ * Windows, the product version on macOS, `VERSION_ID` on Linux.
+ *
+ * A field the runtime cannot answer is left out rather than guessed: the CLI
+ * omits a `None` too (`model_dump(exclude_none=True)`).
+ */
+export function hostFacts() {
+  const facts = {};
+  if (typeof process !== "undefined" && process.platform) {
+    facts.os =
+      process.platform === "win32" ? "windows" : process.platform;
+  }
+  if (typeof process !== "undefined" && process.arch) {
+    // Python's platform.machine() is lower-case, like x86_64/arm64
+    facts.arch = process.arch.toLowerCase();
+  }
+  // optional: process.getBuiltinModule keeps this usable from an embedded
+  // runtime without a global require
+  try {
+    const os =
+      typeof process?.getBuiltinModule === "function"
+        ? process.getBuiltinModule("node:os")
+        : null;
+    if (os && typeof os.release === "function") {
+      const version = os.release();
+      if (version) facts.os_version = String(version);
+    }
+  } catch {
+    // no OS module: the block simply has no os_version
+  }
+  return facts;
+}
+
+/**
+ * Match the Vibe CLI's call source and Mistral's assistant-message schema.
+ *
+ * @param opts.attribution  false leaves the block out (bills the API allowance)
+ * @param opts.version      the CLI release the block reports (default
+ *                          VIBE_CLI_VERSION); pin an older one to look like
+ *                          an older CLI.
+ */
+export function prepareVibeRequest(body, { attribution = true, version } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new TypeError("request body must be a JSON object");
   }
@@ -130,18 +188,11 @@ export function prepareVibeRequest(body, { attribution = true } = {}) {
   if (attribution) {
     // Platform fields follow the host: the CLI reports what it runs on, and a
     // request claiming macOS from a Linux box reads as a replayed client.
-    const platform =
-      typeof process !== "undefined" && process.platform
-        ? process.platform === "win32"
-          ? "windows"
-          : process.platform
-        : "linux";
-    const arch =
-      typeof process !== "undefined" && process.arch ? process.arch : "x64";
+    const facts = hostFacts();
     result = {
       ...result,
       metadata: {
-        ...buildVibeAttribution({ os: platform, arch }),
+        ...buildVibeAttribution({ ...facts, ...(version ? { version } : {}) }),
         ...metadata,
         // the caller may name its own, but it never loses the attribution
         call_source: metadata.call_source ?? VIBE_CALL_SOURCE,
@@ -252,33 +303,29 @@ export function resolveApiKey(clientHeaders, config) {
  * Static model catalog. Names verified against the live endpoints with a Vibe
  * key: `GET /v1/models` and `GET /v1/model-catalog?surface=vibe-code`.
  *
- * This list mirrors the Vibe surface exactly (the six models the catalog
- * serves, plus the `mistral-vibe-cli-*` wire names the CLI itself sends — the
- * harness's LocalModelRoute default is `mistral-vibe-cli-latest`, an alias of
- * mistral-medium-latest). Models outside the Vibe surface (codestral,
- * ministral, pixtral, …) are deliberately absent: they route on the API
- * surface and would bill the API allowance. After sign-in the plugin merges
- * the account's live catalog over this list anyway.
+ * This list mirrors the Vibe surface (the models the catalog serves), plus the
+ * `mistral-vibe-cli-*` wire names the CLI itself sends. Since CLI v3.2.0 the
+ * built-in default is `mistral-large-4-0` (`DEFAULT_ACTIVE_MODEL_CONFIG` in
+ * `vibe/core/config/vibe_schema.py`), and the CLI no longer ships a built-in
+ * Medium 3.5: Mistral refuses that model to Vibe keys up to tier t3 (Free and
+ * Pro). The catalog does keep listing `mistral-medium-latest` with the
+ * `mistral-vibe-cli-latest` alias, and a FREE Vibe key measured 2026-12 can
+ * still call it — so this list keeps it, under a name that says what it is.
+ * Utility calls still send `mistral-vibe-cli-fast`.
+ *
+ * Models outside the Vibe surface (codestral, ministral, pixtral, …) are
+ * deliberately absent: they route on the API surface and would bill the API
+ * allowance. After sign-in the plugin merges the account's live catalog over
+ * this list anyway.
  */
 export const MODELS = {
-  "mistral-vibe-cli-latest": {
-    name: "Mistral Vibe CLI (Medium 3.5)",
-    limit: { context: 262144, output: 32768 },
+  "mistral-large-4-0": {
+    name: "Mistral Large 4 (CLI default)",
+    limit: { context: 1048576, output: 32768 },
     reasoning: true,
     tool_call: true,
     modalities: { input: ["text", "image"] },
     attachment: true,
-  },
-  "mistral-vibe-cli-with-tools": {
-    name: "Mistral Vibe CLI with Tools (Medium 3.5)",
-    limit: { context: 262144, output: 32768 },
-    reasoning: true,
-    tool_call: true,
-  },
-  "mistral-vibe-cli-fast": {
-    name: "Mistral Vibe CLI Fast",
-    limit: { context: 262144, output: 32768 },
-    tool_call: true,
   },
   "mistral-medium-latest": {
     name: "Mistral Medium 3.5",
@@ -288,13 +335,26 @@ export const MODELS = {
     modalities: { input: ["text", "image"] },
     attachment: true,
   },
-  "mistral-large-4-0": {
-    name: "Mistral Large 4",
-    limit: { context: 1048576, output: 32768 },
+  // The CLI's wire names. They are whatever the catalog makes them; the labels
+  // stay neutral because the catalog decides which model they reach.
+  "mistral-vibe-cli-latest": {
+    name: "Mistral Vibe CLI (latest)",
+    limit: { context: 262144, output: 32768 },
     reasoning: true,
     tool_call: true,
     modalities: { input: ["text", "image"] },
     attachment: true,
+  },
+  "mistral-vibe-cli-with-tools": {
+    name: "Mistral Vibe CLI with Tools",
+    limit: { context: 262144, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+  },
+  "mistral-vibe-cli-fast": {
+    name: "Mistral Vibe CLI Fast",
+    limit: { context: 262144, output: 32768 },
+    tool_call: true,
   },
   "zai-glm-5-3": {
     name: "GLM 5.3 (Mistral Hosted)",
@@ -422,6 +482,8 @@ export function loadConfig(env = {}) {
   return {
     upstreamBase: (env.MISTRAL_UPSTREAM_BASE ?? UPSTREAM_BASE).replace(/\/+$/, ""),
     userAgent: env.VIBE_USER_AGENT ?? VIBE_SDK_USER_AGENT,
+    // the CLI release the attribution block reports
+    vibeVersion: env.VIBE_CLI_VERSION || VIBE_CLI_VERSION,
     extraHeaders: parseJson(env.VIBE_EXTRA_HEADERS),
     apiKey: env.MISTRAL_API_KEY || env.VIBE_API_KEY || null,
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),
@@ -469,11 +531,28 @@ export async function identifyKey(apiKey, opts = {}) {
     userAgent: opts.userAgent,
     extraHeaders: opts.extraHeaders,
   });
+  // One retry on a transport error, not on an answer: whoami is a 5s-bounded
+  // read, and a socket that loses its keep-alive race (common on Windows, and
+  // under parallel tests) makes a naming lookup read "unknown" for a fine key.
+  // An HTTP answer, a timeout included, is the endpoint's verdict and is kept.
+  const whoami = async () => {
+    const fetchOnce = async () => {
+      const signal = AbortSignal.timeout(5000);
+      try {
+        const response = await fetch(`${consoleBase}/api/vibe/whoami`, { headers, signal });
+        return { response };
+      } catch (error) {
+        return { error, timedOut: signal.aborted };
+      }
+    };
+    const first = await fetchOnce();
+    // a timed-out read is the endpoint's verdict too: do not double the wait
+    if (first.response || first.timedOut) return first;
+    return fetchOnce();
+  };
   try {
-    const response = await fetch(`${consoleBase}/api/vibe/whoami`, {
-      headers,
-      signal: AbortSignal.timeout(5000),
-    });
+    const { response } = await whoami();
+    if (!response) return { keyType: "unknown" };
     if (response.status === 401 || response.status === 403) {
       return { keyType: "unknown", status: response.status };
     }
@@ -526,16 +605,24 @@ export async function fetchBilling(apiKey, opts = {}) {
     extraHeaders: opts.extraHeaders,
   });
   const out = { subscription: null, budget: null };
-  const [subRes, budRes] = await Promise.allSettled([
-    fetch(`${base}/billing/subscription`, { headers }),
-    fetch(`${base}/billing/budget`, { headers }),
+  // Each read is independent: a refused or reset connection on one endpoint
+  // must not take the other down with it (a pooled keep-alive socket can be
+  // reset between requests, and Promise.allSettled would still discard the
+  // healthy read's body).
+  const read = async (path) => {
+    try {
+      const response = await fetch(`${base}${path}`, { headers });
+      return response.ok ? await response.json().catch(() => null) : null;
+    } catch {
+      return null;
+    }
+  };
+  const [subscription, budget] = await Promise.all([
+    read("/billing/subscription"),
+    read("/billing/budget"),
   ]);
-  if (subRes.status === "fulfilled" && subRes.value.ok) {
-    out.subscription = await subRes.value.json().catch(() => null);
-  }
-  if (budRes.status === "fulfilled" && budRes.value.ok) {
-    out.budget = await budRes.value.json().catch(() => null);
-  }
+  out.subscription = subscription;
+  out.budget = budget;
   return out;
 }
 

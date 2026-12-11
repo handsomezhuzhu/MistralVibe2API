@@ -31,6 +31,7 @@ import {
   prepareVibeRequest,
   sanitizeHeaders,
   UPSTREAM_BASE,
+  VIBE_CLI_VERSION,
   vibeCatalogFromUpstream,
 } from "./src/core.mjs";
 
@@ -44,6 +45,11 @@ function resolveOptions(options = {}) {
     userAgent: options.userAgent,
     extraHeaders: options.extraHeaders,
     usageUrl: options.usageUrl,
+    // The CLI release the attribution block reports. The block is the billing
+    // switch (measured 2026-12); its `version`/`agent_version`/`client_version`
+    // name the CLI that sent it, so they track the CLI release. Pin an older
+    // one to look like an older CLI.
+    vibeVersion: options.vibeVersion ?? VIBE_CLI_VERSION,
     // Whether the Vibe attribution block rides each request. Measured
     // (2026-12): the block is the billing switch and the key type is not —
     // any key with it bills the Vibe allowance, any key without it the API
@@ -193,7 +199,14 @@ const MistralVibePlugin = async (input, options = {}) => {
             const method = init?.method ?? (input instanceof Request ? input.method : "GET");
             if (method.toUpperCase() === "POST" && new URL(url).pathname.replace(/\/+$/, "").endsWith("/chat/completions")) {
               if (body === undefined && input instanceof Request) body = await input.clone().text();
-              if (typeof body === "string") body = JSON.stringify(prepareVibeRequest(JSON.parse(body), { attribution: opts.attribution }));
+              if (typeof body === "string") {
+                body = JSON.stringify(
+                  prepareVibeRequest(JSON.parse(body), {
+                    attribution: opts.attribution,
+                    version: opts.vibeVersion,
+                  })
+                );
+              }
             }
             const headers = sanitizeHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined), {
               apiKey,

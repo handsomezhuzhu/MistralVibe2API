@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+
 import { test } from "node:test";
 import http from "node:http";
 
 import plugin from "../index.mjs";
-import { VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { VIBE_CLI_VERSION, VIBE_SDK_USER_AGENT } from "../src/core.mjs";
+import { listenLocal } from "./listen.mjs";
+import { createMockServer, stopServer } from "./mock-server.mjs";
 
 const mockClient = {
   auth: { set: async () => {}, remove: async () => {} },
@@ -38,7 +41,7 @@ test("config hook declares the provider without touching existing ones", async (
 test("loader returns a fetch that rewrites the request fingerprint", async () => {
   // mock upstream capturing the forwarded request
   const seen = [];
-  const upstream = http.createServer((req, res) => {
+  const upstream = createMockServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
@@ -47,7 +50,7 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
       res.end(JSON.stringify({ ok: true }));
     });
   });
-  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  await listenLocal(upstream, 30000);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -84,6 +87,7 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal(sentMetadata.call_source, "vibe_code");
     assert.equal(sentMetadata.session, "keep");
     assert.equal(sentMetadata.host_kind, "local", "the attribution rides along");
+    assert.equal(sentMetadata.version, VIBE_CLI_VERSION, "the block names the CLI release");
     assert.deepEqual(JSON.parse(seen[0].body).messages, [{ role: "assistant", content: "previous" }]);
 
     const request = new Request(`${loaded.baseURL}/chat/completions`, {
@@ -98,7 +102,7 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal((await loaded.fetch(`${loaded.baseURL}/models`)).status, 200);
     assert.equal(seen[2].body, "");
   } finally {
-    upstream.close();
+    await stopServer(upstream);
   }
 });
 
@@ -133,7 +137,8 @@ test("authorize labels a Vibe key and stores its type", async () => {
     assert.equal(result.metadata.planName, "INDIVIDUAL");
     assert.ok(result.metadata.checkedAt);
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -149,19 +154,20 @@ test("authorize labels an API key differently", async () => {
     assert.equal(result.accountId, "api · …ikey");
     assert.equal(result.metadata.keyType, "api");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
 test("authorize refuses a key Mistral rejects", async () => {
-  const refused = http.createServer((req, res) => {
+  const refused = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       res.writeHead(401);
       res.end();
     });
   });
-  await new Promise((r) => refused.listen(0, "127.0.0.1", r));
+  await listenLocal(refused, 30100);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -171,7 +177,7 @@ test("authorize refuses a key Mistral rejects", async () => {
     assert.equal(result.type, "failed");
     assert.match(result.error, /401/);
   } finally {
-    refused.close();
+    await stopServer(refused);
   }
 });
 
@@ -245,7 +251,8 @@ test("an account that predates key typing is recognised and written back", async
     assert.equal(whoamiCalls, 1, "whoami is asked once per key, not once per read");
     assert.ok(mock.seen.length >= seenBefore);
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -267,7 +274,8 @@ test("the loader backfills the type for an account that never opens usage", asyn
     assert.equal(client.sets.length, 1, "the type was written back");
     assert.equal(client.sets[0].metadata.keyType, "api");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -294,7 +302,8 @@ test("a sign-out that lands while whoami is pending wins: no write-back", async 
     await hooks.auth.usage(getAuth);
     assert.equal(client.sets.length, 0, "the write is dropped when the account moved");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -311,7 +320,8 @@ test("an unreachable whoami leaves the account untouched and still reads usage",
     assert.equal(client.sets.length, 0, "nothing is written when the type is unknown");
     assert.equal(usage.windows[0].aside, false, "unknown keys keep the Vibe pool counting");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -337,7 +347,8 @@ test("an account whose write-back fails still reads usage", async () => {
     assert.equal(usage.plan, "INDIVIDUAL · vibe key");
     assert.equal(usage.windows.length, 2);
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -351,9 +362,11 @@ test("usage hook stays empty without a usageUrl", async () => {
  * A mock serving whoami (console) and the billing endpoints (api), with the
  * whoami plan_type and the budget shape configurable.
  */
-function startAccountMock({ planType = "CHAT", budget = true } = {}) {
+async function startAccountMock({ planType = "CHAT", budget = true } = {}) {
   const seen = [];
-  const server = http.createServer((req, res) => {
+  /** The first request-level problem, raised to the awaiters below. */
+  let lastError = null;
+  const server = createMockServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
@@ -369,7 +382,14 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
         return;
       }
       if (req.url === "/v1/billing/budget" && budget) {
-        assert.equal(req.headers["user-agent"], VIBE_SDK_USER_AGENT);
+        // An assertion inside a request handler must not leave the client
+        // hanging: a failed assert throws out of this callback, the response
+        // never reaches the readiness wait below, and the test times out with a
+        // misleading error. Answer, then fail the wait with the real reason.
+        const uaError =
+          req.headers["user-agent"] === VIBE_SDK_USER_AGENT
+            ? null
+            : new Error(`budget request sent UA ${JSON.stringify(req.headers["user-agent"])}`);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -389,17 +409,23 @@ function startAccountMock({ planType = "CHAT", budget = true } = {}) {
             },
           })
         );
+        if (uaError) lastError = uaError;
         return;
       }
       res.writeHead(404);
       res.end();
     });
   });
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () =>
-      resolve({ server, seen, port: server.address().port })
-    );
-  });
+  const port = await listenLocal(server, 30200);
+  return {
+    server,
+    seen,
+    port,
+    /** Throws the request-level failure, if one was recorded. */
+    check() {
+      if (lastError) throw lastError;
+    },
+  };
 }
 
 test("usage hook reads the billing API and reports both pools", async () => {
@@ -422,7 +448,8 @@ test("usage hook reads the billing API and reports both pools", async () => {
     assert.equal(api.name, "API");
     assert.equal(api.limit, 30);
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -437,7 +464,8 @@ test("usage hook reports the plan alone when /budget is forbidden", async () => 
     const usage = await hooks.auth.usage(async () => ({ type: "api", key: "k" }));
     assert.deepEqual(usage, { plan: "INDIVIDUAL · api key" });
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -473,7 +501,8 @@ test("attribution on (default): every key type's traffic bills the Vibe pool", a
       assert.equal(api.aside, true, `${keyType} key: the API pool only displays`);
     }
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -492,12 +521,17 @@ test("attribution off: the traffic bills the API pool instead", async () => {
         key: "k",
         metadata: { keyType },
       }));
+      assert.ok(
+        usage.windows,
+        `${keyType} key: windows present (${JSON.stringify(usage)}, server saw ${JSON.stringify(mock.seen.map((s) => s.url))})`
+      );
       const [vibe, api] = usage.windows;
       assert.equal(vibe.aside, true, `${keyType} key: the Vibe pool only displays`);
       assert.equal(api.aside, false, `${keyType} key: the API pool counts`);
     }
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -518,7 +552,8 @@ test("a legacy keyPreference option is accepted and ignored", async () => {
     const [vibe] = usage.windows;
     assert.equal(vibe.aside, false, "attribution stays the switch, not the preference");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
@@ -534,12 +569,13 @@ test("an unknown key type still reports the Vibe pool as counting", async () => 
     const [vibe] = usage.windows;
     assert.equal(vibe.aside, false, "unknown keys keep the Vibe pool counting");
   } finally {
-    mock.server.close();
+    mock.check();
+    await stopServer(mock.server);
   }
 });
 
 test("usage hook reads a configured usage endpoint", async () => {
-  const upstream = http.createServer((req, res) => {
+  const upstream = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       assert.equal(req.headers["user-agent"], VIBE_SDK_USER_AGENT);
@@ -547,7 +583,7 @@ test("usage hook reads a configured usage endpoint", async () => {
       res.end(JSON.stringify({ plan: "Pro", used: 37, limit: 100 }));
     });
   });
-  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  await listenLocal(upstream, 30300);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -558,12 +594,12 @@ test("usage hook reads a configured usage endpoint", async () => {
     assert.equal(usage.windows[0].used, 37);
     assert.equal(usage.windows[0].limit, 100);
   } finally {
-    upstream.close();
+    await stopServer(upstream);
   }
 });
 
 test("provider.models merges the upstream list, falling back on failure", async () => {
-  const upstream = http.createServer((req, res) => {
+  const upstream = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       if (req.url === "/v1/models") {
@@ -575,7 +611,7 @@ test("provider.models merges the upstream list, falling back on failure", async 
       res.end();
     });
   });
-  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  await listenLocal(upstream, 30400);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -592,12 +628,12 @@ test("provider.models merges the upstream list, falling back on failure", async 
     const untouched = await hooks.provider.models({ models: { a: {} } }, {});
     assert.deepEqual(untouched, { a: {} });
   } finally {
-    upstream.close();
+    await stopServer(upstream);
   }
 });
 
 test("provider.models prefers the Vibe-surface catalog", async () => {
-  const upstream = http.createServer((req, res) => {
+  const upstream = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       if (req.url === "/v1/model-catalog?surface=vibe-code") {
@@ -620,7 +656,7 @@ test("provider.models prefers the Vibe-surface catalog", async () => {
       res.end();
     });
   });
-  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  await listenLocal(upstream, 30500);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -633,12 +669,12 @@ test("provider.models prefers the Vibe-surface catalog", async () => {
     assert.equal(models["mistral-medium-latest"].name, "Mistral Medium 3.5");
     assert.equal(models["mistral-medium-latest"].limit.context, 262144);
   } finally {
-    upstream.close();
+    await stopServer(upstream);
   }
 });
 
 test("provider.models falls back to /v1/models when the catalog 404s", async () => {
-  const upstream = http.createServer((req, res) => {
+  const upstream = createMockServer((req, res) => {
     req.resume();
     req.on("end", () => {
       if (req.url === "/v1/models") {
@@ -650,7 +686,7 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
       res.end();
     });
   });
-  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  await listenLocal(upstream, 30600);
 
   try {
     const hooks = await plugin.server({ client: mockClient }, {
@@ -663,7 +699,7 @@ test("provider.models falls back to /v1/models when the catalog 404s", async () 
     assert.ok(models["mistral-medium-latest"]);
     assert.equal(models["brand-new"].name, "brand-new");
   } finally {
-    upstream.close();
+    await stopServer(upstream);
   }
 });
 

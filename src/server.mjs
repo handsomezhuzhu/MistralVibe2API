@@ -214,7 +214,12 @@ async function handleChatCompletions(req, res, config, stats) {
 
   let payload;
   try {
-    payload = JSON.stringify(prepareVibeRequest(body, { attribution: config.attribution }));
+    payload = JSON.stringify(
+      prepareVibeRequest(body, {
+        attribution: config.attribution,
+        version: config.vibeVersion,
+      })
+    );
   } catch (error) {
     return sendOpenAIError(res, 400, error.message);
   }
@@ -258,7 +263,12 @@ async function handleAnthropicMessages(req, res, config, stats) {
 
   const openAI = anthropicRequestToOpenAI(body);
   openAI.model = mapModel(openAI.model, config.modelMap);
-  const payload = JSON.stringify(prepareVibeRequest(openAI, { attribution: config.attribution }));
+  const payload = JSON.stringify(
+    prepareVibeRequest(openAI, {
+      attribution: config.attribution,
+      version: config.vibeVersion,
+    })
+  );
 
   const upstream = await fetch(`${config.upstreamBase}/chat/completions`, {
     method: "POST",
