@@ -142,7 +142,7 @@ Accept: text/event-stream        # 流式时
 - **`session_id` 按对话稳定**（由首条用户消息派生），同一对话的多轮请求归为同一会话
 - 调用方显式提供的同名字段优先（逐字段保留）
 - **`version` / `agent_version` / `client_version` 跟官方 CLI 版本走**：v3.1.5 之前它们也是 3.1.5，v3.2.0 起是 CLI 的 `__version__`（当前 3.2.3，见 `src/core.mjs` 的 `VIBE_CLI_VERSION`）。旧版本号会让请求看起来像被重放的老客户端，所以用 `VIBE_CLI_VERSION`（插件选项 `vibeVersion`）覆盖，而不是手改。
-- `os` / `arch` / `os_version` 报本机（Windows 上是 `windows` + `x64` + `os.release()`，即 kernel 版本；macOS 是 `darwin` + 产品版本；Linux 是 `linux` + `VERSION_ID`），字段取不到就不发，和 CLI 的 `exclude_none=True` 一致
+- `os` 和 `arch` 取自代理运行时（Windows 使用 `windows` 作为系统名），`os_version` 取自 `node:os` 的 `release()`。空字段会省略
 - 同时按 Mistral schema 清理 assistant 消息里的 `reasoning_content` / `reasoning`（否则 422，这是 PR 修的另一半问题）
 - **没有伪造的部分**：`user_plan`、`message_id`、`parent_session_id`、`experiment_attributes` 依赖账号或会话内部状态，代理不发；CLI 的 `metadata` 里它们本身也常是缺省的（`exclude_none`）
 

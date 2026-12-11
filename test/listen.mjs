@@ -6,15 +6,21 @@
  * server involved, which turns into a flake across the whole suite. Walking up
  * from a base free of such ports keeps every mock reachable.
  *
- * Each mock passes its own base: mocks spread over distinct bases (what the
- * suites do) can never contend for one port.
+ * Use each port only once per test process so fetch cannot pick an idle
+ * socket from an earlier server listening on the same address.
  */
+const attemptedPorts = new Set();
+
 export function listenLocal(server, base = 20000) {
   return new Promise((resolve, reject) => {
     const tryPort = (candidate, left) => {
+      while (attemptedPorts.has(candidate)) candidate++;
+      attemptedPorts.add(candidate);
       const onError = (error) => {
         server.removeListener("listening", onListening);
-        if (error.code === "EADDRINUSE" && left > 0) return tryPort(candidate + 1, left - 1);
+        if (left > 0 && (error.code === "EADDRINUSE" || error.code === "EACCES")) {
+          return tryPort(candidate + 1, left - 1);
+        }
         reject(error);
       };
       const onListening = () => {

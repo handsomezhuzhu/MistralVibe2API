@@ -20,6 +20,8 @@
  * front of it.
  */
 
+import { release } from "node:os";
+
 export const UPSTREAM_BASE = "https://api.mistral.ai/v1";
 export const UPSTREAM_ORIGIN = "https://api.mistral.ai";
 
@@ -132,14 +134,8 @@ export function buildVibeAttribution(overrides = {}) {
 }
 
 /**
- * The host facts the CLI reports: `os`/`arch` straight from the runtime
- * (`vibe/core/telemetry/build_metadata.py` reads
- * `vibe/utils/platform.py get_platform_id()` and `platform.machine()`), and
- * `os_version` from `get_platform_version()` — the kernel/OS version on
- * Windows, the product version on macOS, `VERSION_ID` on Linux.
- *
- * A field the runtime cannot answer is left out rather than guessed: the CLI
- * omits a `None` too (`model_dump(exclude_none=True)`).
+ * The host facts available to the proxy runtime. Node and Bun both expose
+ * the operating system release through node:os.
  */
 export function hostFacts() {
   const facts = {};
@@ -151,20 +147,8 @@ export function hostFacts() {
     // Python's platform.machine() is lower-case, like x86_64/arm64
     facts.arch = process.arch.toLowerCase();
   }
-  // optional: process.getBuiltinModule keeps this usable from an embedded
-  // runtime without a global require
-  try {
-    const os =
-      typeof process?.getBuiltinModule === "function"
-        ? process.getBuiltinModule("node:os")
-        : null;
-    if (os && typeof os.release === "function") {
-      const version = os.release();
-      if (version) facts.os_version = String(version);
-    }
-  } catch {
-    // no OS module: the block simply has no os_version
-  }
+  const version = release();
+  if (version) facts.os_version = version;
   return facts;
 }
 

@@ -80,12 +80,10 @@ test("the attribution block's version can be pinned to an older CLI", () => {
   assert.equal(metadata.client_version, "3.1.5");
 });
 
-test("hostFacts reports this host the way the CLI does", () => {
+test("hostFacts reports the runtime's OS, architecture, and release", () => {
   const facts = hostFacts();
   assert.equal(facts.os, process.platform === "win32" ? "windows" : process.platform);
   assert.equal(facts.arch, process.arch.toLowerCase());
-  // os.release() is the kernel version on Windows and the product version on
-  // macOS, which is what get_platform_version() reports
   assert.equal(facts.os_version, os.release());
 });
 

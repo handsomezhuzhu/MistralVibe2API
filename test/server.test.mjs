@@ -99,10 +99,8 @@ async function startProxy(upstreamPort, extraEnv = {}) {
     QUIET: "1",
     ...extraEnv,
   });
-  // Only the port the OS just granted this process's mock can race, so start
-  // the proxy's own search from the port after it.
   const server = createProxyServer(config);
-  const port = await listenLocal(server, upstreamPort + 1);
+  const port = await listenLocal(server);
   return { server, port };
 }
 
@@ -358,8 +356,8 @@ test("GET /v1/models falls back to the static catalog when upstream fails", asyn
       res.end("nope");
     });
   });
-  await new Promise((r) => listenLocal(dead).then(r));
-  const proxy = await startProxy(dead.address().port);
+  const port = await listenLocal(dead);
+  const proxy = await startProxy(port);
 
   try {
     const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/models`);
@@ -379,7 +377,7 @@ test("requests without any key are rejected with 401", async () => {
     QUIET: "1",
   });
   const server = createProxyServer(config);
-  const port = await listenLocal(server, 20100);
+  const port = await listenLocal(server);
 
   try {
     const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
