@@ -2,7 +2,7 @@
  * Shared core for MistralVibe2API.
  *
  * What the official Vibe CLI actually sends (verified against the
- * mistralai/mistral-vibe source, v3.2.3):
+ * mistralai/mistral-vibe source, v3.2.4):
  *
  *   POST https://api.mistral.ai/v1/chat/completions
  *   Authorization: Bearer <Vibe API key>          (key created at
@@ -45,7 +45,7 @@ export const VIBE_SDK_USER_AGENT = "speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mis
  * Override with the VIBE_CLI_VERSION env var (or plugin option) when the
  * release moves, the same way VIBE_USER_AGENT follows the SDK.
  */
-export const VIBE_CLI_VERSION = "3.2.3";
+export const VIBE_CLI_VERSION = "3.2.4";
 
 /**
  * The only headers forwarded from the client. Everything else the agent sent
@@ -159,8 +159,10 @@ export function hostFacts() {
  * @param opts.version      the CLI release the block reports (default
  *                          VIBE_CLI_VERSION); pin an older one to look like
  *                          an older CLI.
+ * @param opts.sessionId    the session to report (default: derived from the
+ *                          conversation, in the CLI's UUID shape)
  */
-export function prepareVibeRequest(body, { attribution = true, version } = {}) {
+export function prepareVibeRequest(body, { attribution = true, version, sessionId } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new TypeError("request body must be a JSON object");
   }
@@ -182,7 +184,7 @@ export function prepareVibeRequest(body, { attribution = true, version } = {}) {
         call_source: metadata.call_source ?? VIBE_CALL_SOURCE,
         call_type: metadata.call_type ?? "main_call",
         host_kind: metadata.host_kind ?? "local",
-        session_id: metadata.session_id ?? `vibe-${sessionFingerprint(body)}`,
+        session_id: metadata.session_id ?? vibeSessionId(body, { sessionId }),
       },
     };
   }
@@ -197,9 +199,39 @@ export function prepareVibeRequest(body, { attribution = true, version } = {}) {
 }
 
 /**
- * A stable per-conversation id for requests that carry none, derived from the
- * opening message. Mistral groups a session's requests by it; a fresh id per
- * request would read as many one-request sessions.
+ * The session id the CLI reports: a full lower-case UUID (`vibe --session-id
+ * UUID` takes exactly that shape, and the session log names its folder after
+ * the first 8 characters). A request carrying `vibe-<hex>` instead reports an
+ * id no CLI release mints, so this keeps the shape.
+ *
+ * @param opts.sessionId  the id to report; default: derived from the conversation
+ */
+export function vibeSessionId(body, opts = {}) {
+  if (typeof opts.sessionId === "string" && opts.sessionId) return opts.sessionId;
+  return uuidFromSeed(sessionFingerprint(body));
+}
+
+/** A UUID-shaped id for a conversation, from the same stable seed. */
+function uuidFromSeed(hex) {
+  // v5-style layout (version 5 nibble, RFC 4122 variant), computed from the
+  // session seed so one conversation keeps one id across requests and processes.
+  const bytes = [];
+  let state = 0x811c9dc5;
+  for (let i = 0; i < 16; i++) {
+    // mix the seed with the byte index so blocks differ
+    state = Math.imul(state ^ (hex.charCodeAt(i % hex.length) + i * 131), 0x01000193);
+    bytes.push((state >>> 24) & 0xff);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const s = bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
+}
+
+/**
+ * A stable per-conversation seed for requests that carry no id, derived from
+ * the opening message. Mistral groups a session's requests by the id; a fresh
+ * one per request would read as many one-request sessions.
  */
 function sessionFingerprint(body) {
   const first = Array.isArray(body.messages)
@@ -468,6 +500,8 @@ export function loadConfig(env = {}) {
     userAgent: env.VIBE_USER_AGENT ?? VIBE_SDK_USER_AGENT,
     // the CLI release the attribution block reports
     vibeVersion: env.VIBE_CLI_VERSION || VIBE_CLI_VERSION,
+    // the session id the block reports (default: a UUID derived per conversation)
+    vibeSessionId: env.VIBE_SESSION_ID || null,
     extraHeaders: parseJson(env.VIBE_EXTRA_HEADERS),
     apiKey: env.MISTRAL_API_KEY || env.VIBE_API_KEY || null,
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),

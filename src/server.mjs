@@ -218,6 +218,7 @@ async function handleChatCompletions(req, res, config, stats) {
       prepareVibeRequest(body, {
         attribution: config.attribution,
         version: config.vibeVersion,
+        sessionId: config.vibeSessionId,
       })
     );
   } catch (error) {
@@ -267,6 +268,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
     prepareVibeRequest(openAI, {
       attribution: config.attribution,
       version: config.vibeVersion,
+      sessionId: config.vibeSessionId,
     })
   );
 

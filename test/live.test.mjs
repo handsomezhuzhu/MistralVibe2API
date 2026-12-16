@@ -353,7 +353,7 @@ test("the Vibe CLI fingerprint is what we send", live, async () => {
 test("a proxied request carries the CLI's own attribution block", live, async () => {
   const { model } = await ensureSetup();
   // The attribution block is what lands the completion in the Vibe request
-  // marts; it must look like the provider request an official CLI v3.2.3
+  // marts; it must look like the provider request an official CLI v3.2.4
   // makes (build_request_metadata -> TelemetryRequestMetadata).
   const prepared = prepareVibeRequest({
     model,
@@ -371,5 +371,9 @@ test("a proxied request carries the CLI's own attribution block", live, async ()
   assert.equal(metadata.host_kind, "local");
   assert.equal(metadata.agent_entrypoint, "cli");
   assert.equal(metadata.client_name, "vibe_cli");
-  assert.ok(metadata.session_id, "the block names a session");
+  assert.match(
+    metadata.session_id,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    "the block names a session in the UUID shape `vibe --session-id` takes"
+  );
 });

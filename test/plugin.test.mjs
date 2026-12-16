@@ -88,6 +88,11 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
     assert.equal(sentMetadata.session, "keep");
     assert.equal(sentMetadata.host_kind, "local", "the attribution rides along");
     assert.equal(sentMetadata.version, VIBE_CLI_VERSION, "the block names the CLI release");
+    assert.match(
+      sentMetadata.session_id,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      "the plugin reports the CLI's UUID session shape too"
+    );
     assert.deepEqual(JSON.parse(seen[0].body).messages, [{ role: "assistant", content: "previous" }]);
 
     const request = new Request(`${loaded.baseURL}/chat/completions`, {

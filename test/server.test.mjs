@@ -175,10 +175,15 @@ test("POST /v1/chat/completions passes non-streaming replies through", async () 
     assert.equal(sent.metadata.call_source, "vibe_code");
     assert.equal(sent.metadata.session, "keep");
     assert.equal(sent.metadata.host_kind, "local", "the attribution rides along");
-    // the block names the CLI release it copies (v3.2.3 as of this release)
+    // the block names the CLI release it copies (v3.2.4 as of this release)
     assert.equal(sent.metadata.version, VIBE_CLI_VERSION);
     assert.equal(sent.metadata.agent_version, VIBE_CLI_VERSION);
     assert.equal(sent.metadata.client_version, VIBE_CLI_VERSION);
+    assert.match(
+      sent.metadata.session_id,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      "the server reports the CLI's UUID session shape"
+    );
     assert.deepEqual(sent.messages, [{ role: "assistant", content: "previous" }]);
   } finally {
     await stopServer(proxy.server);

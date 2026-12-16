@@ -16,6 +16,7 @@ import {
   UPSTREAM_BASE,
   VIBE_CLI_VERSION,
   VIBE_SDK_USER_AGENT,
+  vibeSessionId,
 } from "../src/core.mjs";
 
 test("prepareVibeRequest preserves metadata and tool history without mutating input", () => {
@@ -60,14 +61,19 @@ test("prepareVibeRequest rides the full CLI attribution block", () => {
   assert.equal(metadata.host_kind, "local");
   assert.equal(metadata.agent_entrypoint, "cli");
   assert.equal(metadata.client_name, "vibe_cli");
-  // the CLI release the block reports (v3.2.3's __version__)
+  // the CLI release the block reports (v3.2.4's __version__)
   assert.equal(metadata.client_version, VIBE_CLI_VERSION);
   assert.equal(metadata.agent_version, VIBE_CLI_VERSION);
   assert.equal(metadata.version, VIBE_CLI_VERSION);
   assert.ok(metadata.os, "reports the host OS");
   assert.ok(metadata.arch, "reports the host arch");
   assert.equal(metadata.arch, metadata.arch.toLowerCase(), "arch is lower-case");
-  assert.match(metadata.session_id, /^vibe-[0-9a-f]{8}$/);
+  // the CLI reports a full UUID (`vibe --session-id UUID`), not a prefixed hex id
+  assert.match(
+    metadata.session_id,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  );
+  assert.equal(metadata.session_id, metadata.session_id.toLowerCase());
 });
 
 test("the attribution block's version can be pinned to an older CLI", () => {
@@ -85,6 +91,19 @@ test("hostFacts reports the runtime's OS, architecture, and release", () => {
   assert.equal(facts.os, process.platform === "win32" ? "windows" : process.platform);
   assert.equal(facts.arch, process.arch.toLowerCase());
   assert.equal(facts.os_version, os.release());
+});
+
+test("the block reports a caller-chosen session id", () => {
+  const { metadata } = prepareVibeRequest(
+    { messages: [{ role: "user", content: "hello" }] },
+    { sessionId: "0f2a4c11-9d17-4f6e-8a11-2c6d3f0c9b44" }
+  );
+  assert.equal(metadata.session_id, "0f2a4c11-9d17-4f6e-8a11-2c6d3f0c9b44");
+  // and vibeSessionId answers the same shape on its own (v5 layout: version 5)
+  assert.match(
+    vibeSessionId({ messages: [{ role: "user", content: "hello" }] }),
+    /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  );
 });
 
 test("the session id is stable across requests of one conversation", () => {
@@ -299,6 +318,7 @@ test("loadConfig reads env with sane defaults", () => {
   assert.equal(config.upstreamBase, UPSTREAM_BASE);
   assert.equal(config.userAgent, VIBE_SDK_USER_AGENT);
   assert.equal(config.vibeVersion, VIBE_CLI_VERSION);
+  assert.equal(config.vibeSessionId, null);
   assert.equal(config.apiKey, null);
   assert.equal(config.allowClientKey, false);
 
@@ -306,6 +326,7 @@ test("loadConfig reads env with sane defaults", () => {
     MISTRAL_API_KEY: "k",
     VIBE_USER_AGENT: "ua/1.0",
     VIBE_CLI_VERSION: "3.1.5",
+    VIBE_SESSION_ID: "0f2a4c11-9d17-4f6e-8a11-2c6d3f0c9b44",
     VIBE_EXTRA_HEADERS: '{"x-tenant":"acme"}',
     ALLOW_CLIENT_KEY: "1",
     MODEL_MAP: '{"fast":"deepseek-v4-1-flash-1017"}',
@@ -313,6 +334,7 @@ test("loadConfig reads env with sane defaults", () => {
   assert.equal(custom.apiKey, "k");
   assert.equal(custom.userAgent, "ua/1.0");
   assert.equal(custom.vibeVersion, "3.1.5");
+  assert.equal(custom.vibeSessionId, "0f2a4c11-9d17-4f6e-8a11-2c6d3f0c9b44");
   // an empty override falls back to the tracked release, like VIBE_USER_AGENT
   assert.equal(loadConfig({ VIBE_CLI_VERSION: "" }).vibeVersion, VIBE_CLI_VERSION);
   assert.deepEqual(custom.extraHeaders, { "x-tenant": "acme" });

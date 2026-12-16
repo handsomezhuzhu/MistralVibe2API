@@ -50,6 +50,9 @@ function resolveOptions(options = {}) {
     // name the CLI that sent it, so they track the CLI release. Pin an older
     // one to look like an older CLI.
     vibeVersion: options.vibeVersion ?? VIBE_CLI_VERSION,
+    // The session the attribution block names; default: a UUID derived per
+    // conversation, in the shape `vibe --session-id` takes.
+    vibeSessionId: options.vibeSessionId ?? null,
     // Whether the Vibe attribution block rides each request. Measured
     // (2026-12): the block is the billing switch and the key type is not —
     // any key with it bills the Vibe allowance, any key without it the API
@@ -204,6 +207,7 @@ const MistralVibePlugin = async (input, options = {}) => {
                   prepareVibeRequest(JSON.parse(body), {
                     attribution: opts.attribution,
                     version: opts.vibeVersion,
+                    sessionId: opts.vibeSessionId,
                   })
                 );
               }
