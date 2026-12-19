@@ -263,6 +263,21 @@ magpie provider test mistral-vibe
 
 > 首次添加插件时 magpie 会自动下载 Bun 运行时（约 110MB），之后所有插件都跑在它上面。
 
+### 版本与更新（不发布 npm，只认 Git tag）
+
+本项目**不发布到 npm**，`package.json` 里的 `name` 只用于缠包和本地安装，直接 `npm publish` 会被拒（这个包名属于别人）。分发只走 Git：
+
+| 要什么 | 怎么做 |
+| --- | --- |
+| 看有哪些版本 | `git tag -l 'v*'`，或 GitHub 的 Tags 页面 |
+| 装某个固定版本 | `magpie plugin add github:handsomezhuzhu/MistralVibe2API#v0.1.1` |
+| 装最新的 master | `magpie plugin add github:handsomezhuzhu/MistralVibe2API` |
+| 更新已装的插件 | `magpie plugin update mistral-vibe`（拉最新提交），或先改成指向某个 tag |
+| 本地验证某个 tag | `git checkout v0.1.1 && npm test` |
+
+当前版本对应 `package.json` 的 `version`，和 Git tag 一一对应（tag `v0.1.1` = 0.1.1）。
+
+
 插件选项（`magpie plugin options mistral-vibe '<json>'`）：
 
 | 选项 | 说明 |
