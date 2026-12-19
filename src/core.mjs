@@ -161,8 +161,14 @@ export function hostFacts() {
  *                          an older CLI.
  * @param opts.sessionId    the session to report (default: derived from the
  *                          conversation, in the CLI's UUID shape)
+ * @param opts.maxImages    cap images per request for the body's model (0 or
+ *                          unset leaves them alone); the CLI's own rewrite
+ * @param opts.imageLimits  the per-model ceilings (default MODEL_IMAGE_LIMITS)
  */
-export function prepareVibeRequest(body, { attribution = true, version, sessionId } = {}) {
+export function prepareVibeRequest(
+  body,
+  { attribution = true, version, sessionId, maxImages = 0, imageLimits } = {}
+) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new TypeError("request body must be a JSON object");
   }
@@ -194,6 +200,15 @@ export function prepareVibeRequest(body, { attribution = true, version, sessionI
       const { reasoning_content, reasoning, ...rest } = message;
       return rest;
     });
+  }
+  if (maxImages) {
+    // A model's ceiling is the count it accepts; the setting is the one the
+    // user turns on, so the table only picks the number.
+    const limit = imageLimitFor(result.model ?? body.model, {
+      defaultLimit: maxImages,
+      limits: imageLimits ?? MODEL_IMAGE_LIMITS,
+    });
+    result = capRequestImages(result, limit).body;
   }
   return result;
 }
@@ -404,6 +419,101 @@ export const MODELS = {
   },
 };
 
+/* ------------------------------------------------------------------ */
+/* Images per request                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * How many images one request may carry, per model, measured on the live API
+ * (2026-12) against `deepseek-v4-1-flash-1017`, `mistral-large-4-0`,
+ * `mistral-medium-latest` and the `zai-glm-5-3*` names.
+ *
+ * The ceiling belongs to the model, not to the account: DeepSeek V4.1 Flash
+ * answers HTTP 400 `Total number of images exceeds the maximum allowed of 20`
+ * (code 3051) past 20, Medium 3.5 stops at 8, and Large 4 and GLM 5.3 Flash
+ * take 100. `zai-glm-5-3` takes no image at all ("Image input is not enabled
+ * for this model"), so it gets no ceiling and is left alone.
+ *
+ * A request over a model's ceiling is refused outright, which ends the agent's
+ * turn; that is the failure this table lets the proxy avoid. The CLI ships no
+ * such table (it caps every Mistral request at 8), so these come from probing
+ * and are `null` (no capping) for a model nobody measured.
+ */
+export const MODEL_IMAGE_LIMITS = {
+  "deepseek-v4-1-flash-1017": 20,
+  "mistral-medium-latest": 8,
+  "mistral-vibe-cli-latest": 8, // alias of mistral-medium-latest
+  "mistral-vibe-cli-with-tools": 8, // alias of mistral-medium-latest
+  "mistral-vibe-cli-fast": 8, // alias of mistral-small-2603
+  "mistral-large-4-0": 100,
+  "zai-glm-5-3-flash": 100,
+  "zai-glm-5-3-flash-vibe-free": 100, // alias of zai-glm-5-3-flash
+};
+
+/**
+ * The note that stands in for an image dropped to fit a model's ceiling. It
+ * says what happened and how many images were kept, so the model knows the
+ * earlier ones existed and is not left guessing about a hole in a screenshot
+ * sequence.
+ */
+export function droppedImageNote(kept) {
+  return `（此处原有图片，因超出单次请求的图片上限已被省略，本次只发送最近 ${kept} 张）`;
+}
+
+/**
+ * The image ceiling for a model: an explicit setting wins, then the measured
+ * table, then the global default. `0` or a negative number means no ceiling.
+ */
+export function imageLimitFor(model, { defaultLimit = 0, limits = MODEL_IMAGE_LIMITS } = {}) {
+  if (!defaultLimit || defaultLimit < 0) return 0;
+  const measured = limits?.[model];
+  return typeof measured === "number" && measured >= 0 ? measured : defaultLimit;
+}
+
+/**
+ * Cap the images one request carries, the way the Vibe CLI does
+ * (`_keep_recent_images` in the harness's mistral adapter): walk the messages
+ * from the newest to the oldest, keep the newest `limit` images, and replace
+ * every older one in place with a text note.
+ *
+ * Replacing rather than dropping keeps the block where it was, so the
+ * conversation still reads in order and the model sees that something was
+ * elided. An image is any `image_url` content part, which is what both the
+ * OpenAI route and the Anthropic route produce after conversion.
+ *
+ * @returns {{body: object, dropped: number}} the body to send (the input is
+ *   untouched) and how many images were replaced
+ */
+export function capRequestImages(body, limit) {
+  if (!limit || limit < 0 || !Array.isArray(body?.messages)) {
+    return { body, dropped: 0 };
+  }
+  let kept = 0;
+  let dropped = 0;
+  const note = droppedImageNote(limit);
+  // walk the messages newest-first, and each message's parts newest-first, so
+  // the images kept are the most recent ones (the CLI's own order)
+  const messages = body.messages.slice();
+  for (let m = messages.length - 1; m >= 0; m--) {
+    const message = messages[m];
+    if (!Array.isArray(message?.content)) continue;
+    const content = message.content.slice();
+    let touched = false;
+    for (let index = content.length - 1; index >= 0; index--) {
+      if (content[index]?.type !== "image_url") continue;
+      if (kept < limit) {
+        kept++;
+        continue;
+      }
+      content[index] = { type: "text", text: note };
+      touched = true;
+      dropped++;
+    }
+    if (touched) messages[m] = { ...message, content };
+  }
+  return dropped ? { body: { ...body, messages }, dropped } : { body, dropped };
+}
+
 /** Model ids that accept an Anthropic-style vision attachment. */
 export function openAIModelsFromUpstream(data, baseModels) {
   const base = baseModels ?? MODELS;
@@ -490,6 +600,19 @@ function truthy(value) {
   return value === "1" || value === "true" || value === "yes";
 }
 
+/** A non-negative image count, or 0 for unset, "off", or anything unparseable. */
+function parseLimit(value) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value === "boolean") return value ? 20 : 0;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  }
+  const text = String(value).trim().toLowerCase();
+  if (text === "" || text === "off" || text === "false" || text === "no") return 0;
+  const number = Number(text);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+}
+
 /** Build a runtime config from environment variables. */
 export function loadConfig(env = {}) {
   const attributionOff = ["0", "false", "off", "no"].includes(
@@ -502,6 +625,10 @@ export function loadConfig(env = {}) {
     vibeVersion: env.VIBE_CLI_VERSION || VIBE_CLI_VERSION,
     // the session id the block reports (default: a UUID derived per conversation)
     vibeSessionId: env.VIBE_SESSION_ID || null,
+    // Images per request: 0 (the default) sends every image untouched; a
+    // positive number caps them the way the CLI does, at the model's own
+    // measured ceiling no higher than this.
+    maxImages: parseLimit(env.VIBE_MAX_IMAGES),
     extraHeaders: parseJson(env.VIBE_EXTRA_HEADERS),
     apiKey: env.MISTRAL_API_KEY || env.VIBE_API_KEY || null,
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),

@@ -219,6 +219,7 @@ async function handleChatCompletions(req, res, config, stats) {
         attribution: config.attribution,
         version: config.vibeVersion,
         sessionId: config.vibeSessionId,
+        maxImages: config.maxImages,
       })
     );
   } catch (error) {
@@ -269,6 +270,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
       attribution: config.attribution,
       version: config.vibeVersion,
       sessionId: config.vibeSessionId,
+      maxImages: config.maxImages,
     })
   );
 

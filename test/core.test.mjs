@@ -4,10 +4,14 @@ import os from "node:os";
 import { test } from "node:test";
 
 import {
+  capRequestImages,
+  droppedImageNote,
   hostFacts,
+  imageLimitFor,
   isStreamBody,
   loadConfig,
   mapModel,
+  MODEL_IMAGE_LIMITS,
   MODELS,
   openAIModelsFromUpstream,
   prepareVibeRequest,
@@ -138,6 +142,119 @@ test("prepareVibeRequest rejects malformed metadata", () => {
   for (const metadata of ["invalid", 1, true, []]) {
     assert.throws(() => prepareVibeRequest({ metadata }), /metadata must/);
   }
+});
+
+/* ---------------- images per request ---------------- */
+
+const image = (id) => ({ type: "image_url", image_url: { url: `data:image/png;base64,${id}` } });
+const images = (n, prefix = "") =>
+  Array.from({ length: n }, (_, i) => image(`${prefix}${i}`));
+
+test("capRequestImages keeps the newest images and replaces the older ones", () => {
+  const body = {
+    model: "deepseek-v4-1-flash-1017",
+    messages: [{ role: "user", content: [{ type: "text", text: "look" }, ...images(30)] }],
+  };
+  const { body: capped, dropped } = capRequestImages(body, 20);
+  assert.equal(dropped, 10);
+  const content = capped.messages[0].content;
+  assert.equal(content.length, 31, "every block keeps its place");
+  // the first 10 became the note, the last 20 stay images
+  for (const part of content.slice(1, 11)) {
+    assert.deepEqual(part, { type: "text", text: droppedImageNote(20) });
+  }
+  for (const part of content.slice(11)) assert.equal(part.type, "image_url");
+  // newest kept: the last image id is still there, and the newest 20 are 10–29
+  assert.equal(content.at(-1).image_url.url, image("29").image_url.url);
+  assert.equal(content[11].image_url.url, image("10").image_url.url);
+  // the input is untouched
+  assert.equal(body.messages[0].content.filter((p) => p.type === "image_url").length, 30);
+});
+
+test("capRequestImages counts across messages, oldest first", () => {
+  const body = {
+    messages: [
+      { role: "user", content: images(12, "a") },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: images(9, "b") },
+    ],
+  };
+  const { body: capped, dropped } = capRequestImages(body, 20);
+  assert.equal(dropped, 1);
+  // the oldest message loses the one over the line; the newest keeps all 9
+  assert.equal(capped.messages[0].content.filter((p) => p.type === "image_url").length, 11);
+  assert.deepEqual(capped.messages[0].content[0], { type: "text", text: droppedImageNote(20) });
+  assert.equal(capped.messages[2].content.filter((p) => p.type === "image_url").length, 9);
+});
+
+test("capRequestImages leaves a request at or under the limit untouched", () => {
+  const body = { messages: [{ role: "user", content: images(20) }] };
+  const { body: capped, dropped } = capRequestImages(body, 20);
+  assert.equal(dropped, 0);
+  assert.equal(capped, body, "the same object comes back");
+});
+
+test("capRequestImages does nothing when the cap is off", () => {
+  const body = { messages: [{ role: "user", content: images(30) }] };
+  assert.equal(capRequestImages(body, 0).dropped, 0);
+  assert.equal(capRequestImages(body, -1).dropped, 0);
+});
+
+test("the note is Chinese and names how many images were kept", () => {
+  assert.match(droppedImageNote(20), /20/);
+  assert.match(droppedImageNote(20), /图片/);
+});
+
+test("the per-model ceiling is what the live API measured", () => {
+  // measured 2026-12: first count that answers 400, read from its message
+  assert.equal(MODEL_IMAGE_LIMITS["deepseek-v4-1-flash-1017"], 20);
+  assert.equal(MODEL_IMAGE_LIMITS["mistral-medium-latest"], 8);
+  assert.equal(MODEL_IMAGE_LIMITS["mistral-vibe-cli-latest"], 8);
+  assert.equal(MODEL_IMAGE_LIMITS["mistral-vibe-cli-fast"], 8);
+  assert.equal(MODEL_IMAGE_LIMITS["mistral-large-4-0"], 100);
+  assert.equal(MODEL_IMAGE_LIMITS["zai-glm-5-3-flash"], 100);
+  assert.equal(MODEL_IMAGE_LIMITS["zai-glm-5-3-flash-vibe-free"], 100);
+  // GLM 5.3 takes no image at all, so it carries no ceiling
+  assert.equal(MODEL_IMAGE_LIMITS["zai-glm-5-3"], undefined);
+
+  // an unmeasured model falls back to the configured default
+  assert.equal(imageLimitFor("brand-new", { defaultLimit: 20 }), 20);
+  // a measured one wins over it
+  assert.equal(imageLimitFor("deepseek-v4-1-flash-1017", { defaultLimit: 50 }), 20);
+  // and the switch being off means no ceiling at all
+  assert.equal(imageLimitFor("deepseek-v4-1-flash-1017", { defaultLimit: 0 }), 0);
+});
+
+test("prepareVibeRequest applies the model's own ceiling when the cap is on", () => {
+  const deepseek = prepareVibeRequest(
+    { model: "deepseek-v4-1-flash-1017", messages: [{ role: "user", content: images(30) }] },
+    { maxImages: 20 }
+  );
+  assert.equal(
+    deepseek.messages[0].content.filter((p) => p.type === "image_url").length,
+    20,
+    "DeepSeek stops at 20, not the default"
+  );
+
+  const medium = prepareVibeRequest(
+    { model: "mistral-medium-latest", messages: [{ role: "user", content: images(30) }] },
+    { maxImages: 20 }
+  );
+  assert.equal(
+    medium.messages[0].content.filter((p) => p.type === "image_url").length,
+    8,
+    "Medium 3.5 stops at 8"
+  );
+
+  const off = prepareVibeRequest(
+    { model: "deepseek-v4-1-flash-1017", messages: [{ role: "user", content: images(30) }] },
+    {}
+  );
+  assert.equal(
+    off.messages[0].content.filter((p) => p.type === "image_url").length,
+    30,
+    "off by default: every image is sent"
+  );
 });
 
 test("isStreamBody detects stream:true", () => {

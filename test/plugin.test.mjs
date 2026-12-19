@@ -125,6 +125,59 @@ test("auth declares an api-key method and no oauth flow", async () => {
   assert.match(hooks.auth.methods[0].label, /API key/);
 });
 
+test("auth declares the image cap as an off-by-default switch with Chinese copy", async () => {
+  const hooks = await plugin.server({ client: mockClient }, {});
+  const option = hooks.auth.options?.find((o) => o.key === "maxImages");
+  assert.ok(option, "the provider editor lists the cap");
+  assert.equal(option.default, false, "off unless the user turns it on");
+  assert.match(option.descriptions.zh, /图片/);
+  assert.match(option.descriptions.zh, /20/);
+  assert.match(option.description, /newest images/);
+});
+
+test("the loader applies the cap when the switch is on", async () => {
+  const seen = [];
+  const upstream = createMockServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push(Buffer.concat(chunks).toString());
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await listenLocal(upstream, 30900);
+  try {
+    const base = `http://127.0.0.1:${upstream.address().port}`;
+    const images = Array.from({ length: 30 }, (_, i) => ({
+      type: "image_url",
+      image_url: { url: `data:image/png;base64,${i}` },
+    }));
+    const body = JSON.stringify({
+      model: "deepseek-v4-1-flash-1017",
+      messages: [{ role: "user", content: images }],
+    });
+    const countKept = () =>
+      JSON.parse(seen.at(-1)).messages[0].content.filter((p) => p.type === "image_url").length;
+
+    for (const [option, expected] of [[true, 20], [false, 30]]) {
+      const hooks = await plugin.server({ client: mockClient }, {
+        upstreamBase: `${base}/v1`,
+        maxImages: option,
+      });
+      const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "k" }));
+      await loaded.fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      assert.equal(countKept(), expected, `maxImages: ${option}`);
+    }
+  } finally {
+    await new Promise((r) => upstream.close(r));
+  }
+});
+
 test("authorize labels a Vibe key and stores its type", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 

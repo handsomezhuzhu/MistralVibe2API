@@ -275,6 +275,32 @@ magpie provider test mistral-vibe
 | `usageUrl` | 可选用量查询地址，返回 `{plan, used, limit}`；Mistral 没有公开的按 key 用量 API，默认不查 |
 | `attribution` | 计费池开关（默认 `true`）：`true` = 请求带 Vibe 归属块，**流量记 Vibe 池（$300）**；`false` = 不带，流量记 API 池（$30）。实测对 Vibe key 和 API key 都生效——归属块才是计费开关，key 类型只管模型门控 |
 | `keyPreference` | **已废弃**（2026-12 实测推翻其前提：计费池由归属块决定，与 key 类型无关）。仍被接受但无任何效果；旧配置里删掉即可 |
+| `maxImages` | **图片上限开关，默认关闭**。开启后按模型的实际上限裁剪（见下方「图片数量上限」一节），超出的旧图替换成一行中文说明；关闭则原样透传 |
+
+### 图片数量上限（默认关闭，插件设置页有对应开关）
+
+Mistral 对**每个模型**限制了单次请求能携带的图片数，超过就直接拒绝整条请求（`Total number of images exceeds the maximum allowed of N.`，`code 3051`），agent 这一轮就断了。2026-12 实测各模型的上限：
+
+| 模型 | 单次请求图片上限 | 备注 |
+| --- | --- | --- |
+| `deepseek-v4-1-flash-1017` | **20** | Issue [#2](https://github.com/handsomezhuzhu/MistralVibe2API/issues/2) 报告的正是这个 |
+| `mistral-medium-latest` / `mistral-vibe-cli-latest` / `mistral-vibe-cli-with-tools` | **8** | 官方 CLI 硬编码 8 就是按最严的模型定的 |
+| `mistral-vibe-cli-fast` | **8** | `mistral-small-2603` 的别名 |
+| `mistral-large-4-0` | **100** | |
+| `zai-glm-5-3-flash` / `zai-glm-5-3-flash-vibe-free` | **100** | |
+| `zai-glm-5-3` | 不接受图片 | 返回「Image input is not enabled for this model」，因此不设上限 |
+
+**行为与官方 Vibe CLI 一致**（`adapters/mistral.py` 的 `_keep_recent_images`）：从最新的消息往前数，**保留最近的 N 张**，更旧的图片**原地替换成一行文本**，位置不变、历史不乱：
+
+```
+（此处原有图片，因超出单次请求的图片上限已被省略，本次只发送最近 20 张）
+```
+
+- 计数是**跨整条请求**的（不同消息里的图一起算）
+- 会话里的图片本身不会被删除，只在上行那一刻替换
+- 开关关闭（默认）时完全不改动请求，`VIBE_MAX_IMAGES`（独立代理）同理
+
+独立代理里用环境变量开启：`VIBE_MAX_IMAGES=20`（不设或 `off` 即关闭）。
 
 ## Key 类型识别与计费归属
 
@@ -346,6 +372,7 @@ MISTRAL_API_KEY=你的Vibekey node src/server.mjs
 | `VIBE_USER_AGENT` | `speakeasy-sdk/python 3.5.0 2.935.1 1.0.0 mistralai` | 伪装的 UA |
 | `VIBE_CLI_VERSION` | `3.2.4` | 归属块里报的 CLI 版本（`version`/`agent_version`/`client_version`） |
 | `VIBE_SESSION_ID` | 无 | 归属块里报的会话 ID；默认按对话派生 UUID |
+| `VIBE_MAX_IMAGES` | `off` | 图片上限开关：设成数字（如 `20`）即按模型实际上限裁剪，不设或 `off` 原样透传 |
 | `VIBE_EXTRA_HEADERS` | 无 | JSON，额外上游头 |
 | `MODEL_MAP` | 无 | JSON，模型别名，如 `{"fast":"mistral-small-latest"}` |
 | `QUIET` | 关 | 置 `1` 关闭请求日志 |

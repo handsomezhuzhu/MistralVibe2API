@@ -410,6 +410,81 @@ test("GET /health reports the service", async () => {
   }
 });
 
+test("VIBE_MAX_IMAGES caps images per model on both routes", async () => {
+  const upstream = await startMockUpstream();
+  const proxy = await startProxy(upstream.port, { VIBE_MAX_IMAGES: "20" });
+  const many = (n) => Array.from({ length: n }, (_, i) => ({
+    type: "image_url",
+    image_url: { url: `data:image/png;base64,${i}` },
+  }));
+  const keptImages = (body) =>
+    JSON.parse(body).messages
+      .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .filter((p) => p.type === "image_url").length;
+
+  try {
+    // the OpenAI route: DeepSeek's measured ceiling is 20
+    await fetch(`http://127.0.0.1:${proxy.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: [{ type: "text", text: "look" }, ...many(30)] }],
+      }),
+    });
+    assert.equal(keptImages(upstream.received[0].body), 20);
+
+    // the Anthropic route reaches the same cap after conversion, and takes the
+    // model's own ceiling rather than the global number
+    await fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: "mistral-medium-latest",
+        max_tokens: 16,
+        messages: [{
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            ...Array.from({ length: 12 }, () => ({
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: "AAA" },
+            })),
+          ],
+        }],
+      }),
+    });
+    assert.equal(keptImages(upstream.received[1].body), 8, "Medium 3.5 stops at 8");
+  } finally {
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
+  }
+});
+
+test("without VIBE_MAX_IMAGES every image reaches Mistral", async () => {
+  const upstream = await startMockUpstream();
+  const proxy = await startProxy(upstream.port);
+  const many = Array.from({ length: 30 }, (_, i) => ({
+    type: "image_url",
+    image_url: { url: `data:image/png;base64,${i}` },
+  }));
+  try {
+    await fetch(`http://127.0.0.1:${proxy.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: many }],
+      }),
+    });
+    const sent = JSON.parse(upstream.received[0].body);
+    assert.equal(sent.messages[0].content.filter((p) => p.type === "image_url").length, 30);
+  } finally {
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
+  }
+});
+
 test("MODEL_MAP rewrites the model before it reaches Mistral", async () => {
   const upstream = await startMockUpstream();
   const proxy = await startProxy(upstream.port, {

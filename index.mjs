@@ -53,6 +53,15 @@ function resolveOptions(options = {}) {
     // The session the attribution block names; default: a UUID derived per
     // conversation, in the shape `vibe --session-id` takes.
     vibeSessionId: options.vibeSessionId ?? null,
+    // Images per request. The switch the provider editor shows is a boolean;
+    // a number in the options file is taken as it is. Off (the default) sends
+    // every image; on caps them at each model's own measured ceiling.
+    maxImages:
+      typeof options.maxImages === "number"
+        ? options.maxImages
+        : options.maxImages === true
+          ? 1
+          : 0,
     // Whether the Vibe attribution block rides each request. Measured
     // (2026-12): the block is the billing switch and the key type is not —
     // any key with it bills the Vibe allowance, any key without it the API
@@ -138,6 +147,31 @@ const MistralVibePlugin = async (input, options = {}) => {
 
     auth: {
       provider: PROVIDER,
+      /**
+       * Switches the provider's editor lists under "Plugin options". The image
+       * cap is off by default: on, it is the CLI's own rewrite (keep the newest
+       * N images, replace older ones with a note), with N taken per model.
+       */
+      options: [
+        {
+          key: "maxImages",
+          label: "Cap images per request",
+          labels: { zh: "限制单次请求的图片数量" },
+          description:
+            "Off by default. Mistral refuses a request that carries more images than the " +
+            "model accepts, which ends the agent's turn. When on, only the newest images " +
+            "are sent (DeepSeek V4.1 Flash 20, Medium 3.5 8, Large 4 and GLM 5.3 Flash 100), " +
+            "and older ones are replaced by a short note, as the Vibe CLI does.",
+          descriptions: {
+            zh:
+              "默认关闭。Mistral 对每个模型限制了单次请求能带的图片数，超过就直接报错，" +
+              "整轮 agent 都会中断。开启后只发送最新的图片（DeepSeek V4.1 Flash 20 张、" +
+              "Medium 3.5 8 张、Large 4 与 GLM 5.3 Flash 100 张），更旧的图片会被替换成" +
+              "一行中文说明，与官方 Vibe CLI 的处理方式一致。",
+          },
+          default: false,
+        },
+      ],
       methods: [
         {
           type: "api",
@@ -208,6 +242,7 @@ const MistralVibePlugin = async (input, options = {}) => {
                     attribution: opts.attribution,
                     version: opts.vibeVersion,
                     sessionId: opts.vibeSessionId,
+                    maxImages: opts.maxImages,
                   })
                 );
               }
