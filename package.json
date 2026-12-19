@@ -1,6 +1,6 @@
 {
   "name": "mistral-vibe-2api",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reverse proxy that keeps a Mistral Vibe API key usable inside third-party agents: forwards requests with the official Vibe CLI's fingerprint. Works as a magpie/OpenCode provider plugin or as a standalone OpenAI/Anthropic-compatible proxy.",
   "type": "module",
   "main": "./index.mjs",
