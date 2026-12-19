@@ -178,6 +178,109 @@ test("the loader applies the cap when the switch is on", async () => {
   }
 });
 
+test("the loader honours a per-model image table from the options", async () => {
+  const seen = [];
+  const upstream = createMockServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push(Buffer.concat(chunks).toString());
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await listenLocal(upstream, 30950);
+  try {
+    const base = `http://127.0.0.1:${upstream.address().port}`;
+    const images = Array.from({ length: 30 }, (_, i) => ({
+      type: "image_url",
+      image_url: { url: `data:image/png;base64,${i}` },
+    }));
+    // magpie's options editor hands options as JSON, so imageLimits may arrive
+    // as a string or as an object; both are accepted
+    const hooks = await plugin.server({ client: mockClient }, {
+      upstreamBase: `${base}/v1`,
+      maxImages: 20,
+      imageLimits: '{"deepseek-v4-1-flash-1017": 5}',
+    });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "k" }));
+    await loaded.fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: images }],
+      }),
+    });
+    const kept = JSON.parse(seen[0]).messages[0].content.filter(
+      (p) => p.type === "image_url"
+    ).length;
+    assert.equal(kept, 5, "the user's own count wins over the measured 20");
+  } finally {
+    await new Promise((r) => upstream.close(r));
+  }
+});
+
+test("the Plugin options switch reaches the plugin through input.magpie", async () => {
+  const seen = [];
+  const upstream = createMockServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push(Buffer.concat(chunks).toString());
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await listenLocal(upstream, 30970);
+  try {
+    const base = `http://127.0.0.1:${upstream.address().port}`;
+    const images = Array.from({ length: 30 }, (_, i) => ({
+      type: "image_url",
+      image_url: { url: `data:image/png;base64,${i}` },
+    }));
+    // magpie hands a Plugin options switch over as input.magpie.option(...)
+    const input = {
+      client: mockClient,
+      magpie: { option: (provider, key) => (provider === "mistral-vibe" && key === "maxImages" ? true : false) },
+    };
+    const hooks = await plugin.server(input, { upstreamBase: `${base}/v1` });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "k" }));
+    await loaded.fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: images }],
+      }),
+    });
+    const kept = JSON.parse(seen[0]).messages[0].content.filter(
+      (p) => p.type === "image_url"
+    ).length;
+    assert.equal(kept, 20, "the switch alone turns the cap on");
+
+    // the same input with the switch off leaves every image alone
+    seen.length = 0;
+    const offInput = { client: mockClient, magpie: { option: () => false } };
+    const offHooks = await plugin.server(offInput, { upstreamBase: `${base}/v1` });
+    const offLoaded = await offHooks.auth.loader(async () => ({ type: "api", key: "k" }));
+    await offLoaded.fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "deepseek-v4-1-flash-1017",
+        messages: [{ role: "user", content: images }],
+      }),
+    });
+    assert.equal(
+      JSON.parse(seen[0]).messages[0].content.filter((p) => p.type === "image_url").length,
+      30
+    );
+  } finally {
+    await new Promise((r) => upstream.close(r));
+  }
+});
+
 test("authorize labels a Vibe key and stores its type", async () => {
   const mock = await startAccountMock({ planType: "CHAT" });
 

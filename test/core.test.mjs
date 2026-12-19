@@ -14,6 +14,7 @@ import {
   MODEL_IMAGE_LIMITS,
   MODELS,
   openAIModelsFromUpstream,
+  parseImageLimits,
   prepareVibeRequest,
   resolveApiKey,
   sanitizeHeaders,
@@ -203,6 +204,50 @@ test("capRequestImages does nothing when the cap is off", () => {
 test("the note is Chinese and names how many images were kept", () => {
   assert.match(droppedImageNote(20), /20/);
   assert.match(droppedImageNote(20), /图片/);
+});
+
+test("a user's own per-model table wins over the measured one", () => {
+  const overrides = { "deepseek-v4-1-flash-1017": 16, "mistral-large-4-0": 0, "brand-new": 12 };
+  assert.equal(imageLimitFor("deepseek-v4-1-flash-1017", { defaultLimit: 20, overrides }), 16);
+  // 0 pins a model as uncapped, even one that was measured
+  assert.equal(imageLimitFor("mistral-large-4-0", { defaultLimit: 20, overrides }), 0);
+  // a model nobody measured can still be given a count
+  assert.equal(imageLimitFor("brand-new", { defaultLimit: 20, overrides }), 12);
+  // and one the table knows, with no override, keeps its measured ceiling
+  assert.equal(imageLimitFor("mistral-medium-latest", { defaultLimit: 20, overrides }), 8);
+});
+
+test("parseImageLimits reads the per-model JSON and ignores what it cannot use", () => {
+  assert.deepEqual(parseImageLimits('{"deepseek-v4-1-flash-1017":16}'), {
+    "deepseek-v4-1-flash-1017": 16,
+  });
+  // numbers as strings are taken; bad values and bad shapes are dropped
+  assert.deepEqual(parseImageLimits({ a: "20", b: -1, c: "x", "": 5 }), { a: 20 });
+  // nothing useful reads as no table at all
+  assert.equal(parseImageLimits(undefined), undefined);
+  assert.equal(parseImageLimits(""), undefined);
+  assert.equal(parseImageLimits("not json"), undefined);
+  assert.equal(parseImageLimits("[1,2]"), undefined);
+});
+
+test("prepareVibeRequest applies the user's per-model table", () => {
+  const capped = prepareVibeRequest(
+    { model: "deepseek-v4-1-flash-1017", messages: [{ role: "user", content: images(30) }] },
+    { maxImages: 20, imageLimitOverrides: { "deepseek-v4-1-flash-1017": 12 } }
+  );
+  assert.equal(
+    capped.messages[0].content.filter((p) => p.type === "image_url").length,
+    12
+  );
+});
+
+test("loadConfig reads VIBE_MAX_IMAGES and VIBE_IMAGE_LIMITS", () => {
+  const config = loadConfig({ VIBE_MAX_IMAGES: "20", VIBE_IMAGE_LIMITS: '{"a":3}' });
+  assert.equal(config.maxImages, 20);
+  assert.deepEqual(config.imageLimitOverrides, { a: 3 });
+  const off = loadConfig({ VIBE_MAX_IMAGES: "off" });
+  assert.equal(off.maxImages, 0);
+  assert.equal(off.imageLimitOverrides, undefined);
 });
 
 test("the per-model ceiling is what the live API measured", () => {

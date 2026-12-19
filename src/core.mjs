@@ -164,10 +164,19 @@ export function hostFacts() {
  * @param opts.maxImages    cap images per request for the body's model (0 or
  *                          unset leaves them alone); the CLI's own rewrite
  * @param opts.imageLimits  the per-model ceilings (default MODEL_IMAGE_LIMITS)
+ * @param opts.imageLimitOverrides  the user's own per-model counts, which win
+ *                          over the measured ones
  */
 export function prepareVibeRequest(
   body,
-  { attribution = true, version, sessionId, maxImages = 0, imageLimits } = {}
+  {
+    attribution = true,
+    version,
+    sessionId,
+    maxImages = 0,
+    imageLimits,
+    imageLimitOverrides,
+  } = {}
 ) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new TypeError("request body must be a JSON object");
@@ -207,6 +216,7 @@ export function prepareVibeRequest(
     const limit = imageLimitFor(result.model ?? body.model, {
       defaultLimit: maxImages,
       limits: imageLimits ?? MODEL_IMAGE_LIMITS,
+      overrides: imageLimitOverrides,
     });
     result = capRequestImages(result, limit).body;
   }
@@ -463,11 +473,40 @@ export function droppedImageNote(kept) {
 /**
  * The image ceiling for a model: an explicit setting wins, then the measured
  * table, then the global default. `0` or a negative number means no ceiling.
+ *
+ * @param opts.overrides  per-model counts from the user (a partial table); they
+ *   win over the measured ones, so a model can be re-tuned without a release
+ * @param opts.limits     the measured table (MODEL_IMAGE_LIMITS by default)
  */
-export function imageLimitFor(model, { defaultLimit = 0, limits = MODEL_IMAGE_LIMITS } = {}) {
+export function imageLimitFor(
+  model,
+  { defaultLimit = 0, limits = MODEL_IMAGE_LIMITS, overrides } = {}
+) {
   if (!defaultLimit || defaultLimit < 0) return 0;
+  const override = overrides?.[model];
+  if (typeof override === "number" && override >= 0) return override;
   const measured = limits?.[model];
   return typeof measured === "number" && measured >= 0 ? measured : defaultLimit;
+}
+
+/**
+ * Read a per-model ceiling table: a JSON object of `{ "<model id>": <count> }`,
+ * or undefined when it is absent or unreadable. A count of 0 means "no
+ * ceiling", which is also how a model that rejects images (or one the user
+ * wants left whole) is pinned.
+ */
+export function parseImageLimits(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = typeof value === "string" ? parseJson(value) : value;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const table = {};
+  for (const [model, count] of Object.entries(parsed)) {
+    const number = typeof count === "number" ? count : Number(count);
+    if (typeof model !== "string" || !model) continue;
+    if (!Number.isFinite(number) || number < 0) continue;
+    table[model] = Math.floor(number);
+  }
+  return Object.keys(table).length ? table : undefined;
 }
 
 /**
@@ -629,6 +668,9 @@ export function loadConfig(env = {}) {
     // positive number caps them the way the CLI does, at the model's own
     // measured ceiling no higher than this.
     maxImages: parseLimit(env.VIBE_MAX_IMAGES),
+    // Per-model counts that win over the measured table, as JSON:
+    // {"deepseek-v4-1-flash-1017": 16, "mistral-large-4-0": 0}
+    imageLimitOverrides: parseImageLimits(env.VIBE_IMAGE_LIMITS),
     extraHeaders: parseJson(env.VIBE_EXTRA_HEADERS),
     apiKey: env.MISTRAL_API_KEY || env.VIBE_API_KEY || null,
     allowClientKey: truthy(env.ALLOW_CLIENT_KEY),

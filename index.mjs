@@ -27,6 +27,7 @@ import {
   loadConfig,
   MODELS,
   openAIModelsFromUpstream,
+  parseImageLimits,
   poolForAttribution,
   prepareVibeRequest,
   sanitizeHeaders,
@@ -62,6 +63,9 @@ function resolveOptions(options = {}) {
         : options.maxImages === true
           ? 1
           : 0,
+    // Per-model counts, either a JSON string or an object, that win over the
+    // measured table: {"deepseek-v4-1-flash-1017": 16, "mistral-large-4-0": 0}
+    imageLimitOverrides: parseImageLimits(options.imageLimits),
     // Whether the Vibe attribution block rides each request. Measured
     // (2026-12): the block is the billing switch and the key type is not —
     // any key with it bills the Vibe allowance, any key without it the API
@@ -79,6 +83,27 @@ function resolveOptions(options = {}) {
 const MistralVibePlugin = async (input, options = {}) => {
   const opts = resolveOptions(options);
   const client = input?.client;
+
+  /**
+   * Whether the image cap is on, read the way magpie hands its switches over:
+   * a `Plugin options` switch lives in settings and reaches the plugin through
+   * `input.magpie.option(provider, key)`, not through the package options.
+   * The Options JSON's own `maxImages` counts too, so either way of turning it
+   * on works; the switch only says on/off, so it uses the default 20.
+   */
+  function maxImagesNow() {
+    const fromSwitch = input?.magpie?.option?.(PROVIDER, "maxImages");
+    if (fromSwitch === true) return opts.maxImages || 20;
+    return opts.maxImages;
+  }
+
+  /**
+   * The per-model ceiling table from the Options JSON editor (`imageLimits`),
+   * re-read each time so an edit lands without restarting the plugin.
+   */
+  function imageLimitOverridesNow() {
+    return parseImageLimits(options.imageLimits) ?? opts.imageLimitOverrides;
+  }
 
   /**
    * The account's key type: what authorize stored, or a fresh whoami read
@@ -242,7 +267,8 @@ const MistralVibePlugin = async (input, options = {}) => {
                     attribution: opts.attribution,
                     version: opts.vibeVersion,
                     sessionId: opts.vibeSessionId,
-                    maxImages: opts.maxImages,
+                    maxImages: maxImagesNow(),
+                    imageLimitOverrides: imageLimitOverridesNow(),
                   })
                 );
               }

@@ -220,6 +220,7 @@ async function handleChatCompletions(req, res, config, stats) {
         version: config.vibeVersion,
         sessionId: config.vibeSessionId,
         maxImages: config.maxImages,
+        imageLimitOverrides: config.imageLimitOverrides,
       })
     );
   } catch (error) {
@@ -271,6 +272,7 @@ async function handleAnthropicMessages(req, res, config, stats) {
       version: config.vibeVersion,
       sessionId: config.vibeSessionId,
       maxImages: config.maxImages,
+      imageLimitOverrides: config.imageLimitOverrides,
     })
   );
 
