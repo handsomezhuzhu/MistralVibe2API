@@ -461,13 +461,18 @@ export const MODEL_IMAGE_LIMITS = {
 };
 
 /**
- * The note that stands in for an image dropped to fit a model's ceiling. It
- * says what happened and how many images were kept, so the model knows the
- * earlier ones existed and is not left guessing about a hole in a screenshot
- * sequence.
+ * The note that stands in for an image dropped to fit a model's ceiling, kept
+ * byte-for-byte in step with the CLI's own `_DROPPED_IMAGE_TEXT`
+ * (harness/runtimes/python/.../adapters/mistral.py), so a capped request reads
+ * exactly like one the official CLI sent:
+ *
+ *   [Image removed: only the 8 most recent images are sent]
+ *
+ * The number is the cap this request was held to, which is the model's own
+ * ceiling here rather than the CLI's fixed 8.
  */
 export function droppedImageNote(kept) {
-  return `（此处原有图片，因超出单次请求的图片上限已被省略，本次只发送最近 ${kept} 张）`;
+  return `[Image removed: only the ${kept} most recent images are sent]`;
 }
 
 /**

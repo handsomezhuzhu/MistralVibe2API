@@ -201,9 +201,16 @@ test("capRequestImages does nothing when the cap is off", () => {
   assert.equal(capRequestImages(body, -1).dropped, 0);
 });
 
-test("the note is Chinese and names how many images were kept", () => {
-  assert.match(droppedImageNote(20), /20/);
-  assert.match(droppedImageNote(20), /图片/);
+test("the note is the CLI's own wording, verbatim", () => {
+  // mistral-vibe adapters/mistral.py: _DROPPED_IMAGE_TEXT
+  assert.equal(
+    droppedImageNote(8),
+    "[Image removed: only the 8 most recent images are sent]"
+  );
+  assert.equal(
+    droppedImageNote(20),
+    "[Image removed: only the 20 most recent images are sent]"
+  );
 });
 
 test("a user's own per-model table wins over the measured one", () => {

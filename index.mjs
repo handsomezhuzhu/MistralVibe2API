@@ -186,13 +186,14 @@ const MistralVibePlugin = async (input, options = {}) => {
             "Off by default. Mistral refuses a request that carries more images than the " +
             "model accepts, which ends the agent's turn. When on, only the newest images " +
             "are sent (DeepSeek V4.1 Flash 20, Medium 3.5 8, Large 4 and GLM 5.3 Flash 100), " +
-            "and older ones are replaced by a short note, as the Vibe CLI does.",
+            "and older ones are replaced by the CLI's own note, word for word. " +
+            "Per-model limits go in the Options JSON (imageLimits).",
           descriptions: {
             zh:
               "默认关闭。Mistral 对每个模型限制了单次请求能带的图片数，超过就直接报错，" +
               "整轮 agent 都会中断。开启后只发送最新的图片（DeepSeek V4.1 Flash 20 张、" +
               "Medium 3.5 8 张、Large 4 与 GLM 5.3 Flash 100 张），更旧的图片会被替换成" +
-              "一行中文说明，与官方 Vibe CLI 的处理方式一致。",
+              "官方 CLI 的原句，一字不差。要改各模型的具体数字，用 Options 里的 imageLimits。",
           },
           default: false,
         },
