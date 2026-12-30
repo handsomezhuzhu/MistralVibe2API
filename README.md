@@ -294,12 +294,12 @@ magpie provider test mistral-vibe
 | 要什么 | 怎么做 |
 | --- | --- |
 | 看有哪些版本 | `git tag -l 'v*'`，或 GitHub 的 Tags 页面 |
-| 装某个固定版本 | `magpie plugin add github:handsomezhuzhu/MistralVibe2API#v0.1.1` |
+| 装某个固定版本 | `magpie plugin add github:handsomezhuzhu/MistralVibe2API#v0.2.0` |
 | 装最新的 master | `magpie plugin add github:handsomezhuzhu/MistralVibe2API` |
 | 更新已装的插件 | `magpie plugin update mistral-vibe`（拉最新提交），或先改成指向某个 tag |
-| 本地验证某个 tag | `git checkout v0.1.1 && npm test` |
+| 本地验证某个 tag | `git checkout v0.2.0 && npm test` |
 
-当前版本对应 `package.json` 的 `version`，和 Git tag 一一对应（tag `v0.1.1` = 0.1.1）。
+当前版本对应 `package.json` 的 `version`，和 Git tag 一一对应（tag `v0.2.0` = 0.2.0）。
 
 
 插件选项（`magpie plugin options mistral-vibe '<json>'`）：
