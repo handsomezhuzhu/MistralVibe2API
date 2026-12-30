@@ -111,6 +111,57 @@ test("loader returns a fetch that rewrites the request fingerprint", async () =>
   }
 });
 
+test("the loader drops the fields Mistral refuses before forwarding", async () => {
+  // Issue #3: magpie hands the plugin the body its own translation made,
+  // and an agent behind it may have sent OpenAI's `store`/`user`/… that
+  // Mistral refuses whole (422, code 3051).
+  const seen = [];
+  const upstream = createMockServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push(Buffer.concat(chunks).toString());
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await listenLocal(upstream, 30950);
+  try {
+    const base = `http://127.0.0.1:${upstream.address().port}`;
+    const hooks = await plugin.server({ client: mockClient }, { upstreamBase: `${base}/v1` });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "k" }));
+    const response = await loaded.fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mistral-large-4-0",
+        messages: [
+          { role: "user", content: "hi", name: "bob" },
+          { role: "assistant", content: null, refusal: null, tool_calls: [
+            { id: "c1", type: "function", function: { name: "f", arguments: "{}" }, cache_control: { type: "ephemeral" } },
+          ] },
+        ],
+        store: false,
+        safety_identifier: "s",
+        tools: [{ type: "function", function: { name: "f", parameters: { type: "object" }, cache_control: { type: "ephemeral" } } }],
+      }),
+    });
+    assert.equal(response.status, 200);
+    const sent = JSON.parse(seen[0]);
+    assert.equal(sent.store, undefined);
+    assert.equal(sent.safety_identifier, undefined);
+    assert.deepEqual(sent.messages[0], { role: "user", content: "hi" });
+    assert.deepEqual(sent.messages[1].tool_calls, [
+      { id: "c1", type: "function", function: { name: "f", arguments: "{}" } },
+    ]);
+    assert.deepEqual(sent.tools, [
+      { type: "function", function: { name: "f", parameters: { type: "object" } } },
+    ]);
+  } finally {
+    await new Promise((r) => upstream.close(r));
+  }
+});
+
 test("loader without an api login returns no baseURL", async () => {
   const hooks = await plugin.server({ client: mockClient }, {});
   const loaded = await hooks.auth.loader(async () => ({ type: "oauth" }));

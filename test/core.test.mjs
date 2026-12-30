@@ -49,11 +49,127 @@ test("prepareVibeRequest preserves metadata and tool history without mutating in
     tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }],
   });
   assert.deepEqual(prepared.messages[3], { role: "assistant", content: "answer" });
-  // other roles keep their fields
-  assert.equal(prepared.messages[0].reasoning, "keep");
-  assert.equal(prepared.messages[2].reasoning, "keep");
+  // a reasoning field is refused on every role, not just the assistant's
+  assert.deepEqual(prepared.messages[0], { role: "user", content: "question" });
+  assert.deepEqual(prepared.messages[2], { role: "tool", tool_call_id: "call-1", content: "result" });
   // the input is untouched
   assert.deepEqual(body, original);
+});
+
+test("prepareVibeRequest drops the OpenAI fields Mistral's closed schema refuses", () => {
+  // Issue #3: every one of these is refused whole with 422 "Extra inputs are
+  // not permitted" (measured 2026-12-30), and most harnesses cannot be told
+  // to leave them out.
+  const body = {
+    model: "mistral-large-4-0",
+    messages: [{ role: "user", content: "hi" }],
+    store: false,
+    user: "user-1",
+    logit_bias: { "1": 1 },
+    prompt_cache_retention: "24h",
+    safety_identifier: "abc",
+    max_completion_tokens: 99,
+    seed: 7,
+    thinking: { type: "enabled", budget_tokens: 100 },
+    enable_thinking: true,
+    verbosity: "low",
+    // Mistral's own fields stay as they came
+    temperature: 0.2,
+    prompt_cache_key: "cache-1",
+    parallel_tool_calls: true,
+    response_format: { type: "json_object" },
+  };
+  const prepared = prepareVibeRequest(body);
+  assert.deepEqual(
+    Object.keys(prepared).sort(),
+    ["messages", "metadata", "model", "parallel_tool_calls", "prompt_cache_key", "response_format", "temperature"],
+    "only fields Mistral's schema lists reach the wire"
+  );
+});
+
+test("prepareVibeRequest drops incompatible fields inside messages, chunks and tools", () => {
+  const toolCall = { id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } };
+  const body = {
+    model: "mistral-large-4-0",
+    messages: [
+      { role: "system", content: "system", name: "sys" },
+      { role: "user", content: "hi", name: "bob" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look", cache_control: { type: "ephemeral" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low" }, cache_control: { type: "ephemeral" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low", cache_control: { type: "ephemeral" } } },
+        ],
+      },
+      {
+        role: "assistant",
+        content: "ok",
+        refusal: null,
+        reasoning_content: "thought",
+        cache_control: { type: "ephemeral" },
+        tool_calls: [{ ...toolCall, cache_control: { type: "ephemeral" }, function: { ...toolCall.function, cache_control: { type: "ephemeral" } } }],
+      },
+      { role: "tool", tool_call_id: "call-1", content: "result", name: "lookup", extra: "x" },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: { name: "lookup", description: "d", parameters: { type: "object" }, strict: true },
+        cache_control: { type: "ephemeral" },
+      },
+    ],
+  };
+  const original = structuredClone(body);
+  const prepared = prepareVibeRequest(body);
+
+  assert.deepEqual(prepared.messages[0], { role: "system", content: "system" }, "a system message takes no name");
+  assert.deepEqual(prepared.messages[1], { role: "user", content: "hi" }, "a user message takes no name");
+  assert.deepEqual(prepared.messages[2].content, [
+    { type: "text", text: "look" },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low" } },
+    { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low" } },
+  ], "a chunk loses its cache mark and keeps its own fields");
+  assert.deepEqual(prepared.messages[3], {
+    role: "assistant",
+    content: "ok",
+    tool_calls: [toolCall],
+  }, "refusal, reasoning and cache marks are gone from the assistant message and its tool call");
+  assert.deepEqual(prepared.messages[4], {
+    role: "tool", tool_call_id: "call-1", content: "result", name: "lookup",
+  }, "a tool message keeps its name and loses the rest");
+  assert.deepEqual(prepared.tools, [{
+    type: "function",
+    function: { name: "lookup", description: "d", parameters: { type: "object" }, strict: true },
+  }], "a tool definition keeps its schema and loses its cache mark");
+  // the input is untouched
+  assert.deepEqual(body, original);
+});
+
+test("a request Mistral takes as it came is not rewritten", () => {
+  const message = { role: "user", content: [{ type: "text", text: "hi" }] };
+  const body = { model: "mistral-large-4-0", messages: [message], stream: true };
+  const prepared = prepareVibeRequest(body);
+  assert.equal(prepared.messages[0], message, "a fitting message is the same object");
+  // a message that does not fit is copied, not edited in place
+  const marked = { role: "assistant", content: "ok", refusal: null };
+  const withMark = { model: "mistral-large-4-0", messages: [marked] };
+  prepareVibeRequest(withMark);
+  assert.equal(withMark.messages[0], marked);
+  assert.equal(marked.refusal, null);
+});
+
+test("a role or chunk type Mistral has no schema for is left for Mistral to refuse", () => {
+  const body = {
+    model: "mistral-large-4-0",
+    messages: [
+      { role: "developer", content: "instructions", name: "dev" },
+      { role: "user", content: [{ type: "redacted_thinking", data: "AAAA", signature: "sig" }] },
+    ],
+  };
+  const prepared = prepareVibeRequest(body);
+  assert.deepEqual(prepared.messages[0], { role: "developer", content: "instructions", name: "dev" });
+  assert.deepEqual(prepared.messages[1].content, [{ type: "redacted_thinking", data: "AAAA", signature: "sig" }]);
 });
 
 test("prepareVibeRequest rides the full CLI attribution block", () => {

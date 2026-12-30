@@ -191,6 +191,46 @@ test("POST /v1/chat/completions passes non-streaming replies through", async () 
   }
 });
 
+test("POST /v1/chat/completions drops the fields Mistral refuses before forwarding", async () => {
+  // Issue #3: a harness that always sends OpenAI's `store`/`user`/… would
+  // otherwise be refused whole by Mistral (422, code 3051).
+  const upstream = await startMockUpstream();
+  const proxy = await startProxy(upstream.port);
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxy.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "mistral-large-4-0",
+        messages: [
+          { role: "system", content: "sys", name: "sys" },
+          { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
+          { role: "assistant", content: "ok", refusal: null },
+        ],
+        store: false,
+        user: "user-1",
+        logit_bias: { "1": 1 },
+        max_completion_tokens: 50,
+        temperature: 0.2,
+      }),
+    });
+    assert.equal(res.status, 200);
+    const sent = JSON.parse(upstream.received[0].body);
+    assert.equal(sent.store, undefined);
+    assert.equal(sent.user, undefined);
+    assert.equal(sent.logit_bias, undefined);
+    assert.equal(sent.max_completion_tokens, undefined);
+    assert.equal(sent.temperature, 0.2, "a field Mistral takes is kept");
+    assert.deepEqual(sent.messages[0], { role: "system", content: "sys" });
+    assert.deepEqual(sent.messages[1].content, [{ type: "text", text: "hi" }]);
+    assert.deepEqual(sent.messages[2], { role: "assistant", content: "ok" });
+    assert.equal(sent.metadata.call_source, "vibe_code", "the attribution still rides");
+  } finally {
+    await stopServer(proxy.server);
+    await stopServer(upstream.server);
+  }
+});
+
 test("POST /v1/chat/completions rejects invalid metadata before calling upstream", async () => {
   const upstream = await startMockUpstream();
   const proxy = await startProxy(upstream.port);

@@ -153,6 +153,73 @@ export function hostFacts() {
 }
 
 /**
+ * The fields Mistral's chat-completions endpoint takes, read from the same
+ * closed schema it validates against (docs.mistral.ai openapi.yaml:
+ * ChatCompletionRequest and the message, content chunk, tool call and tool
+ * schemas under it, each `additionalProperties: false`). Measured on the
+ * live API (2026-12-30): a field outside these lists is refused whole with
+ * 422 "Extra inputs are not permitted" (code 3051), whether it is OpenAI's
+ * (`store`, `user`, `logit_bias`, `prompt_cache_retention`,
+ * `safety_identifier`, `max_completion_tokens`, `seed`, …) or another
+ * vendor's thinking switch (`thinking`, `enable_thinking`). `metadata` is
+ * the one open object in the schema, and that is where the attribution
+ * block rides.
+ */
+const MISTRAL_REQUEST_FIELDS = new Set([
+  "model", "messages", "temperature", "top_p", "max_tokens", "min_tokens",
+  "stream", "stop", "random_seed", "metadata", "response_format", "tools",
+  "tool_choice", "presence_penalty", "frequency_penalty", "repetition_penalty",
+  "top_k", "logprobs", "top_logprobs", "prompt_logprobs",
+  "top_prompt_logprobs", "n", "prediction", "parallel_tool_calls",
+  "reasoning_effort", "prompt_mode", "guardrails", "prompt_cache_key",
+  "service_tier", "safe_prompt",
+]);
+/** Message fields per role: only a tool message takes a `name`. */
+const MISTRAL_MESSAGE_FIELDS = {
+  system: new Set(["role", "content"]),
+  user: new Set(["role", "content"]),
+  assistant: new Set(["role", "content", "tool_calls", "prefix"]),
+  tool: new Set(["role", "content", "tool_call_id", "name"]),
+};
+/** Content chunk fields per chunk `type`. */
+const MISTRAL_CHUNK_FIELDS = {
+  text: new Set(["type", "text"]),
+  image_url: new Set(["type", "image_url"]),
+  document_url: new Set(["type", "document_url", "document_name"]),
+  reference_chunk: new Set(["type", "reference_ids"]),
+  file_chunk: new Set(["type", "file_id"]),
+  think: new Set(["type", "thinking", "signature", "closed"]),
+  tool_reference_chunk: new Set([
+    "type", "tool", "title", "url", "favicon", "description",
+  ]),
+  audio: new Set(["type", "input_audio"]),
+  resource_chunk: new Set(["type", "uri", "content"]),
+  resource_link_chunk: new Set(["type", "uri", "metadata"]),
+  input_audio: new Set(["type", "input_audio"]),
+  "text/plain": new Set(["type", "text"]),
+};
+/** The `image_url` object of an image chunk (OpenAI's shape, which Mistral takes). */
+const MISTRAL_IMAGE_URL_FIELDS = new Set(["url", "detail"]);
+/** A tool call on an assistant message; `function` holds the name and arguments. */
+const MISTRAL_TOOL_CALL_FIELDS = new Set(["id", "type", "function", "index"]);
+const MISTRAL_FUNCTION_CALL_FIELDS = new Set(["name", "arguments"]);
+/** A tool definition; a `function` tool's `function` object holds the schema. */
+const MISTRAL_TOOL_FIELDS = new Set([
+  "type", "function", "tool_configuration", "library_ids", "connector_id",
+  "authorization",
+]);
+const MISTRAL_FUNCTION_FIELDS = new Set(["name", "description", "parameters", "strict"]);
+
+/** Keep only the fields of an object that a closed schema lists; null when none. */
+function pickFields(object, allowed) {
+  const out = {};
+  for (const [key, value] of Object.entries(object)) {
+    if (allowed.has(key)) out[key] = value;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
  * Match the Vibe CLI's call source and Mistral's assistant-message schema.
  *
  * @param opts.attribution  false leaves the block out (bills the API allowance)
@@ -203,13 +270,7 @@ export function prepareVibeRequest(
       },
     };
   }
-  if (Array.isArray(body.messages)) {
-    result.messages = body.messages.map((message) => {
-      if (message?.role !== "assistant") return message;
-      const { reasoning_content, reasoning, ...rest } = message;
-      return rest;
-    });
-  }
+  result = fitMistralRequest(result);
   if (maxImages) {
     // A model's ceiling is the count it accepts; the setting is the one the
     // user turns on, so the table only picks the number.
@@ -221,6 +282,92 @@ export function prepareVibeRequest(
     result = capRequestImages(result, limit).body;
   }
   return result;
+}
+
+/**
+ * The body with every field Mistral's closed schema refuses left out, at
+ * each level the endpoint validates: the request, each message, each
+ * content chunk, each tool call, each tool definition (the field lists
+ * above). The input is not mutated; an object is copied only when a field
+ * of it is dropped, so a request Mistral takes as it came is sent as it
+ * came.
+ *
+ * This is the fallback for harnesses that cannot be told which body fields
+ * to send (issue #3): the request is made acceptable instead of refused
+ * whole. Nothing is renamed on the way — `max_completion_tokens` is
+ * dropped, not mapped onto `max_tokens` — because a rename guesses at the
+ * caller's intent where a drop only forgets an optional knob. A value the
+ * schema takes but the model refuses (`top_k`, `reasoning_effort`) is the
+ * model's answer and is left for the model to give.
+ */
+export function fitMistralRequest(body) {
+  const out = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (MISTRAL_REQUEST_FIELDS.has(key)) out[key] = value;
+  }
+  if (Array.isArray(out.messages)) out.messages = withFitted(out.messages, fitMessage);
+  if (Array.isArray(out.tools)) out.tools = withFitted(out.tools, fitTool);
+  return out;
+}
+
+/**
+ * The object narrowed to the schema's fields: the same object when it
+ * already fits, a fresh copy when a field of it is dropped. A fresh copy
+ * is safe to narrow further; the caller's object never is.
+ */
+function fitObject(object, allowed) {
+  if (!object || typeof object !== "object" || Array.isArray(object)) return object;
+  const fitted = pickFields(object, allowed);
+  return fitted && Object.keys(fitted).length === Object.keys(object).length ? object : fitted ?? object;
+}
+
+/** The object with `field` replaced by `value`, copied only when the value changed. */
+function withField(object, field, value) {
+  return value === object[field] ? object : { ...object, [field]: value };
+}
+
+/** The array with each element fitted; the same array when every element already fits. */
+function withFitted(array, fit) {
+  const fitted = array.map(fit);
+  return fitted.every((element, index) => element === array[index]) ? array : fitted;
+}
+
+function fitMessage(message) {
+  const role = message?.role;
+  // a role Mistral has no schema for is Mistral's to refuse, not ours
+  const allowed = Object.hasOwn(MISTRAL_MESSAGE_FIELDS, role) ? MISTRAL_MESSAGE_FIELDS[role] : null;
+  if (!allowed) return message;
+  let fitted = fitObject(message, allowed);
+  if (Array.isArray(fitted?.content)) fitted = withField(fitted, "content", withFitted(fitted.content, fitContentChunk));
+  if (Array.isArray(fitted?.tool_calls)) fitted = withField(fitted, "tool_calls", withFitted(fitted.tool_calls, fitToolCall));
+  return fitted;
+}
+
+function fitContentChunk(chunk) {
+  const allowed = Object.hasOwn(MISTRAL_CHUNK_FIELDS, chunk?.type) ? MISTRAL_CHUNK_FIELDS[chunk.type] : null;
+  // a chunk type Mistral has no schema for is Mistral's to refuse
+  if (!allowed) return chunk;
+  let fitted = fitObject(chunk, allowed);
+  if (fitted.image_url && typeof fitted.image_url === "object") {
+    fitted = withField(fitted, "image_url", pickFields(fitted.image_url, MISTRAL_IMAGE_URL_FIELDS) ?? fitted.image_url);
+  }
+  return fitted;
+}
+
+function fitToolCall(call) {
+  let fitted = fitObject(call, MISTRAL_TOOL_CALL_FIELDS);
+  if (fitted.function && typeof fitted.function === "object") {
+    fitted = withField(fitted, "function", pickFields(fitted.function, MISTRAL_FUNCTION_CALL_FIELDS) ?? fitted.function);
+  }
+  return fitted;
+}
+
+function fitTool(tool) {
+  let fitted = fitObject(tool, MISTRAL_TOOL_FIELDS);
+  if (fitted.function && typeof fitted.function === "object") {
+    fitted = withField(fitted, "function", pickFields(fitted.function, MISTRAL_FUNCTION_FIELDS) ?? fitted.function);
+  }
+  return fitted;
 }
 
 /**
@@ -395,6 +542,21 @@ export const MODELS = {
   "mistral-vibe-cli-fast": {
     name: "Mistral Vibe CLI Fast",
     limit: { context: 262144, output: 32768 },
+    tool_call: true,
+  },
+  // Mistral 5 (Preview), on the Vibe surface since 2026-12-30 (1M context,
+  // reasoning low/high/max). Their image ceiling and API price are not
+  // measured, so they carry neither: no cap, and an unknown cost.
+  "mistral-5-0-flash": {
+    name: "Mistral 5 Flash (Preview)",
+    limit: { context: 1048576, output: 32768 },
+    reasoning: true,
+    tool_call: true,
+  },
+  "mistral-5-0-nano": {
+    name: "Mistral 5 Nano (Preview)",
+    limit: { context: 1048576, output: 32768 },
+    reasoning: true,
     tool_call: true,
   },
   "zai-glm-5-3": {
@@ -886,6 +1048,8 @@ export const MODEL_PRICES = {
   "mistral-vibe-cli-fast": null,
   "mistral-medium-latest": null,
   "mistral-large-4-0": { input: 0.7, cachedInput: 0.07, output: 2.1 },
+  "mistral-5-0-flash": null, // Preview: no published API rate measured
+  "mistral-5-0-nano": null,
   "zai-glm-5-3": { input: 1.4, cachedInput: 0.14, output: 4.4 },
   "zai-glm-5-3-flash": { input: 0.15, cachedInput: 0.03, output: 0.5 },
   "zai-glm-5-3-flash-vibe-free": { input: 0.15, cachedInput: 0.03, output: 0.5 },
