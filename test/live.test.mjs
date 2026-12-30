@@ -164,10 +164,16 @@ test("Vibe surface model names route on the Vibe surface", live, async (t) => {
     const { status, json } = await chat({
       model: name,
       messages: [{ role: "user", content: "Reply with exactly: OK" }],
-      max_tokens: 16,
+      // Reasoning models spend the budget on thinking first: Large 4 needs
+      // ~15 tokens of it for this prompt, so a small cap leaves no room for
+      // the answer and the completion ends on `length` with thinking only.
+      max_tokens: 64,
     });
     assert.equal(status, 200, `${name} answered 200 (${JSON.stringify(json).slice(0, 300)})`);
-    assert.ok(completionText(json?.choices?.[0]?.message), `${name} returned content`);
+    assert.ok(
+      completionText(json?.choices?.[0]?.message),
+      `${name} returned content (finish=${json?.choices?.[0]?.finish_reason}, usage=${JSON.stringify(json?.usage)})`
+    );
   }
 });
 
